@@ -1,0 +1,35 @@
+{
+  "gitlab": {
+    "host": "gitlab.com"
+  },
+  "slack": {
+    "ownerUserId": "U0000000000"
+  },
+  "policy": {
+    "mr_push_fix": "auto",
+    "mr_approve": "auto",
+    "mr_review_comments": "ask",
+    "gitlab_note": "ask",
+    "slack_reply": "ask",
+    "mr_open": "ask"
+  },
+  "poll": {
+    "gitlabSeconds": 60,
+    "slackSeconds": 300
+  },
+  "limits": {
+    "agentRunsPerDay": 500,
+    "fixAttemptsPerMr": 3,
+    "runBudgetUsd": 5
+  },
+  "models": {
+    "triage": "haiku",
+    "work": "opus"
+  },
+  "git": {
+    "signingKey": "~/.ssh/id_ed25519.pub"
+  },
+  "projects": [],
+  "stateDir": "~/.local/state/standin",
+  "workDir": "~/code"
+}
