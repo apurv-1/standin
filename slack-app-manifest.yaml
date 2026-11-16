@@ -1,0 +1,42 @@
+# Slack app manifest for standin.
+# Create the app at https://api.slack.com/apps -> "Create New App" -> "From a manifest", then:
+#   1. Basic Information -> App-Level Tokens: create a token with the connections:write scope. This is SLACK_APP_TOKEN (xapp-).
+#   2. Install the app to the workspace. The Bot User OAuth Token is SLACK_BOT_TOKEN (xoxb-),
+#      and the User OAuth Token is SLACK_USER_TOKEN (xoxp-).
+display_information:
+  name: standin
+  description: Handles your GitLab merge requests and Slack mentions, and asks before it speaks for you.
+features:
+  bot_user:
+    display_name: standin
+    always_online: true
+  app_home:
+    home_tab_enabled: false
+    # The Messages tab is the remote control: proposals arrive here.
+    messages_tab_enabled: true
+    # Lets the owner type "pause", "resume", "status", and plain instructions in the DM.
+    messages_tab_read_only_enabled: false
+oauth_config:
+  scopes:
+    bot:
+      # Post and update the approval DMs.
+      - chat:write
+      # Open the DM channel with the owner.
+      - im:write
+      # Receive the owner's DM commands and instructions through the message.im event.
+      - im:history
+    user:
+      # Post approved replies and messages as the owner. This is the only thing the owner token is used for.
+      - chat:write
+settings:
+  event_subscriptions:
+    bot_events:
+      # Messages the owner types in the DM with the app.
+      - message.im
+  interactivity:
+    # Delivers the Approve, Reject, and Edit button clicks and the edit modal.
+    is_enabled: true
+  org_deploy_enabled: false
+  # Events arrive over a websocket the daemon opens, so no public URL is needed.
+  socket_mode_enabled: true
+  token_rotation_enabled: false
