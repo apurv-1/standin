@@ -431,6 +431,45 @@ impl SlackWeb {
         Ok(items)
     }
 
+    /// The OAuth scopes a token holds, from the `x-oauth-scopes` header of `auth.test`. For
+    /// `standin doctor`. An invalid token is an `ApiError::Auth`.
+    pub async fn token_scopes(&self, identity: SlackIdentity) -> Result<Vec<String>, ApiError> {
+        let url = self
+            .base
+            .join("auth.test")
+            .map_err(|e| ApiError::Decode(e.to_string()))?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(self.token(Some(identity)).expose())
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.without_url().to_string()))?;
+        let scopes = response
+            .headers()
+            .get("x-oauth-scopes")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let status = response.status().as_u16();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| ApiError::Network(e.without_url().to_string()))?;
+        let body: Value =
+            serde_json::from_str(&text).map_err(|e| ApiError::Decode(format!("auth.test: {e}")))?;
+        if body.get("ok").and_then(Value::as_bool) != Some(true) {
+            let code = body.get("error").and_then(Value::as_str);
+            return Err(classify_error(status, code, None));
+        }
+        Ok(scopes)
+    }
+
     /// Every workspace member, `users.list` with the owner token. Fills the name cache.
     pub async fn users_list(&self) -> Result<Vec<SlackUser>, ApiError> {
         let raw = self
@@ -1239,6 +1278,32 @@ mod tests {
             assert!(api.socket_url().await.is_err());
             assert_eq!(seen.borrow()[0].auth, "Bearer xapp-app");
             assert_eq!(seen.borrow()[0].path, "/api/apps.connections.open");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn token_scopes_come_from_the_auth_test_header() {
+        local(async {
+            let (base, seen) = fake_slack(vec![
+                (
+                    200,
+                    vec![("x-oauth-scopes", "search:read, users:read,chat:write")],
+                    json!({ "ok": true }).to_string(),
+                ),
+                ok(json!({ "ok": false, "error": "invalid_auth" })),
+            ])
+            .await;
+            let api = client(base);
+            assert_eq!(
+                api.token_scopes(SlackIdentity::Owner).await.unwrap(),
+                vec!["search:read", "users:read", "chat:write"]
+            );
+            assert!(matches!(
+                api.token_scopes(SlackIdentity::Owner).await,
+                Err(ApiError::Auth(_))
+            ));
+            assert_eq!(seen.borrow()[0].auth, "Bearer xoxp-user");
         })
         .await;
     }
