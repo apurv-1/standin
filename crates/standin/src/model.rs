@@ -1197,6 +1197,8 @@ pub enum CardState {
     Failed(String),
     Rejected,
     Expired,
+    /// A later run replaced it, or withdrew it by asking nothing.
+    Withdrawn,
     /// Policy refused it, with the reason.
     Refused(String),
     /// A follow-up run is preparing a new version.

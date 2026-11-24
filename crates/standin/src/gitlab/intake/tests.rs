@@ -292,6 +292,14 @@ impl Store for FakeStore {
         unreachable!()
     }
 
+    fn supersede_pending(
+        &self,
+        _key: &ConversationKey,
+        _run_id: uuid::Uuid,
+    ) -> Result<u64, StoreError> {
+        unreachable!()
+    }
+
     fn recover_interrupted(&self, _now: Timestamp) -> Result<u64, StoreError> {
         unreachable!()
     }

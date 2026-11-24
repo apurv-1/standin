@@ -389,6 +389,7 @@ fn status_label(state: &CardState) -> &'static str {
         CardState::Failed(_) => "Failed",
         CardState::Rejected => "Rejected",
         CardState::Expired => "Expired",
+        CardState::Withdrawn => "Withdrawn",
         CardState::Refused(_) => "Refused by policy",
         CardState::Revising => "Preparing a new version",
     }

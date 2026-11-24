@@ -308,7 +308,8 @@ impl GitlabApi for FakeGitlab {
 /// A shell script that behaves like `claude -p` for the three kinds of start the daemon makes:
 /// the startup probe, a research lane run (which really calls the bridge through
 /// `standin mcp-read`), and an owner lane run, new or resumed. Every start appends its arguments
-/// to `$FAKE_DIR/calls`, one start per line.
+/// to `$FAKE_DIR/calls`, one start per line. A research run asks nothing while
+/// `$FAKE_DIR/no-asks` exists.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 printf '%s ' "$@" >> "$FAKE_DIR/calls"
 echo >> "$FAKE_DIR/calls"
@@ -339,6 +340,10 @@ if [ -n "$mcp" ]; then
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"slack_thread\",\"arguments\":{\"channel\":\"C0123ABC\",\"thread_ts\":\"$FAKE_TS\"}}}" \
     | STANDIN_BRIDGE_SOCKET="$socket" STANDIN_BRIDGE_TOKEN="$token" "$STANDIN_EXE" mcp-read > "$FAKE_DIR/bridge.out"
+  if [ -f "$FAKE_DIR/no-asks" ]; then
+    echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-research","total_cost_usd":0.02,"num_turns":2,"result":"","structured_output":{"summary":"Nothing is needed from the owner now.","proposals":[]}}'
+    exit 0
+  fi
   cat <<EOF
 {"type":"result","subtype":"success","is_error":false,"session_id":"sess-research","total_cost_usd":0.02,"num_turns":2,"result":"","structured_output":{"summary":"Someone asked the group to review the cache fix.","proposals":[{"action":"slack_reply","target":{"type":"slack","channel":"C0123ABC","thread_ts":"$FAKE_TS"},"text":"Looks good to me.","change":null,"confidence":0.7,"questions":[],"evidence":[{"claim":"The thread asks for a review.","url":null,"call_id":1}],"ask_owner":false}]}}
 EOF
@@ -715,6 +720,104 @@ async fn an_owner_dm_runs_in_the_owner_lane_and_resumes_its_session() {
         );
         // Both answers went to the owner's DM and nowhere else.
         assert!(world.slack.posts.borrow().iter().all(|p| p.channel == DM));
+        world.stop().await;
+    })
+    .await;
+}
+
+impl World {
+    fn dm_cards(&self) -> Vec<OutgoingMessage> {
+        self.slack
+            .posts_to(DM)
+            .into_iter()
+            .filter(|p| p.blocks.is_some())
+            .collect()
+    }
+
+    /// A first group mention, run to its research card after the quiet window.
+    async fn first_card(&self) -> Proposal {
+        self.alice_mentions(&self.mention_ts, None, "can someone review the cache fix?")
+            .await;
+        settle().await;
+        self.clock.advance(BURST_QUIET + Duration::from_secs(1));
+        eventually("the research card", || self.pending_research_cards() == 1).await;
+        self.store
+            .proposals_with_status(ProposalStatus::Pending)
+            .unwrap()
+            .remove(0)
+    }
+
+    /// A second mention in the same thread, run after its quiet window.
+    async fn second_round(&self, text: &str) {
+        let ts = time_to_ts(self.clock.now());
+        self.alice_mentions(&ts, Some(&self.mention_ts.clone()), text)
+            .await;
+        settle().await;
+        self.clock.advance(BURST_QUIET + Duration::from_secs(1));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_second_round_ask_after_a_decided_card_is_a_new_message() {
+    local(async {
+        let world = start().await;
+        let first = world.first_card().await;
+        world
+            .send(SocketEvent::Action(CardAction {
+                button: CardButton::Approve,
+                proposal_id: first.id,
+                version: first.version,
+                user_id: OWNER.into(),
+                team_id: TEAM.into(),
+                channel: DM.into(),
+                message_ts: "1900000000.000001".into(),
+                trigger_id: "trigger".into(),
+            }))
+            .await;
+        eventually("the first proposal is executed", || {
+            world
+                .store
+                .proposal(first.id)
+                .unwrap()
+                .is_some_and(|p| p.status == ProposalStatus::Executed)
+        })
+        .await;
+        assert_eq!(world.dm_cards().len(), 1);
+
+        // Days later the thread asks again. Editing Monday's message would notify nobody.
+        world.second_round("one more look at the follow-up?").await;
+        eventually("a second card message", || world.dm_cards().len() == 2).await;
+        assert_eq!(world.pending_research_cards(), 1);
+        world.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_run_that_asks_nothing_withdraws_the_waiting_card() {
+    local(async {
+        let world = start().await;
+        let first = world.first_card().await;
+        std::fs::write(world.fake_dir.join("no-asks"), "").unwrap();
+        world.second_round("never mind, sorted it out").await;
+        eventually("the old ask is withdrawn", || {
+            world
+                .store
+                .proposal(first.id)
+                .unwrap()
+                .is_some_and(|p| p.status == ProposalStatus::Superseded)
+        })
+        .await;
+        eventually("the card shows it", || {
+            world
+                .slack
+                .updates
+                .borrow()
+                .last()
+                .is_some_and(|(_, text)| text.starts_with("Withdrawn"))
+        })
+        .await;
+        assert_eq!(world.dm_cards().len(), 1, "no new card for nothing");
         world.stop().await;
     })
     .await;

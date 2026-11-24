@@ -265,6 +265,15 @@ impl SqliteStore {
     }
 }
 
+/// Marks the `Pending` proposals of the conversation that other runs made as `Superseded`.
+fn supersede_others(conn: &Connection, key: &str, run_id: &str) -> Result<usize, StoreError> {
+    Ok(conn.execute(
+        "UPDATE proposals SET status = 'superseded', result = COALESCE(result, ?3)
+         WHERE conversation = ?1 AND status = 'pending' AND run_id != ?2",
+        params![key, run_id, SUPERSEDED],
+    )?)
+}
+
 /// Creates the file with mode 0600 when it does not exist, and tightens it when it does.
 #[cfg(unix)]
 fn create_private_file(path: &Path) -> Result<(), StoreError> {
@@ -894,11 +903,7 @@ impl Store for SqliteStore {
         let tx = self.immediate()?;
         if status == ProposalStatus::Pending {
             // One card per conversation: the newest run's questions replace older ones.
-            tx.execute(
-                "UPDATE proposals SET status = 'superseded', result = COALESCE(result, ?3)
-                 WHERE conversation = ?1 AND status = 'pending' AND run_id != ?2",
-                params![key, run_id, SUPERSEDED],
-            )?;
+            supersede_others(&tx, &key, &run_id)?;
         }
         let prepared = proposal
             .prepared
@@ -943,6 +948,15 @@ impl Store for SqliteStore {
         };
         tx.commit()?;
         Ok(stored)
+    }
+
+    fn supersede_pending(
+        &self,
+        key: &ConversationKey,
+        run_id: uuid::Uuid,
+    ) -> Result<u64, StoreError> {
+        let changed = supersede_others(&self.conn, &key.to_string(), &run_id.to_string())?;
+        Ok(changed as u64)
     }
 
     fn proposal(&self, id: RowId) -> Result<Option<Proposal>, StoreError> {
@@ -1892,6 +1906,36 @@ mod tests {
         store.retry_work(&thread("1.0"), &[a.id], at(500)).unwrap();
         assert_eq!(store.count_events(EventStatus::New).unwrap(), 0);
         assert_eq!(conv(&store, &thread("1.0")).state, ConversationState::Idle);
+    }
+
+    #[test]
+    fn supersede_pending_retires_other_runs_asks_even_without_a_new_one() {
+        let store = mem();
+        let key = thread("1.0");
+        add(&store, event("a", key.clone(), Trust::Other, 0), 0);
+        let old_run = Uuid::new_v4();
+        let new_run = Uuid::new_v4();
+        let old = store
+            .insert_proposal(proposal(key.clone(), old_run, vec![], PolicyDecision::Ask))
+            .unwrap();
+        let mine = store
+            .insert_proposal(proposal(key.clone(), new_run, vec![], PolicyDecision::Ask))
+            .unwrap();
+        // insert_proposal already retired the old one; the run's own asks stay.
+        assert_eq!(store.supersede_pending(&key, new_run).unwrap(), 0);
+        assert_eq!(
+            store.proposal(mine.id).unwrap().unwrap().status,
+            ProposalStatus::Pending
+        );
+        // A later run that asks nothing retires what is still waiting.
+        assert_eq!(store.supersede_pending(&key, Uuid::new_v4()).unwrap(), 1);
+        let mine = store.proposal(mine.id).unwrap().unwrap();
+        assert_eq!(mine.status, ProposalStatus::Superseded);
+        assert_eq!(mine.result.as_deref(), Some(SUPERSEDED));
+        assert_eq!(
+            store.proposal(old.id).unwrap().unwrap().status,
+            ProposalStatus::Superseded
+        );
     }
 
     #[test]

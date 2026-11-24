@@ -561,6 +561,13 @@ mod tests {
             ) -> Result<(), StoreError> {
                 unimplemented!("{UNUSED}")
             }
+            fn supersede_pending(
+                &self,
+                _: &ConversationKey,
+                _: uuid::Uuid,
+            ) -> Result<u64, StoreError> {
+                unimplemented!("{UNUSED}")
+            }
             fn recover_interrupted(&self, _: Timestamp) -> Result<u64, StoreError> {
                 unimplemented!("{UNUSED}")
             }

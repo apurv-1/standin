@@ -198,7 +198,11 @@ Slack posts set `unfurl_links` and `unfurl_media` to false, GitLab quick actions
 ## Asking the owner
 
 Cards go to the owner's DM with the bot.
-One card per conversation is updated in place, never stacked.
+One card per conversation is updated in place while it is waiting, never stacked.
+A new ask after the card was decided or expired is posted as a new card message, because Slack does not notify anyone about an edit.
+The old message keeps showing how its own proposal ended.
+A run's proposals replace whatever earlier runs of the conversation still have waiting.
+A run that asks nothing withdraws the waiting card, which then shows "Withdrawn".
 A card shows the exact final text, the destination, who asked and their tier, and the source behind each key claim.
 Buttons: Approve, Edit, Reject, and Answer when the run had open questions.
 Only a tap approves.

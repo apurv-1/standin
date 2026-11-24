@@ -1369,6 +1369,12 @@ impl Daemon {
     /// proposals become the conversation's card, and refusals are reported.
     async fn apply(&self, item: &WorkItem, handled: handlers::Handled) {
         let key = &item.conversation.key;
+        // A card that is still waiting is revised in place. Any other ask is a new message, because
+        // Slack raises no notification for an edit of an old one.
+        let was_pending = self
+            .store
+            .pending_for(key)
+            .is_ok_and(|pending| !pending.is_empty());
         self.record_run(&handled.run);
         if let Err(err) = self.store.set_session(key, handled.session.as_ref()) {
             tracing::error!(error = %err, "could not store the session");
@@ -1376,6 +1382,11 @@ impl Daemon {
         let _ = self
             .store
             .put_cached(&summary_key(handled.run.run_id), "1", &handled.summary);
+        // The run saw what earlier runs still had waiting and was told its answer replaces them,
+        // so they are retired even when it asks nothing new.
+        if let Err(err) = self.store.supersede_pending(key, handled.run.run_id) {
+            tracing::error!(error = %err, "could not retire older proposals");
+        }
         // Pause can arrive while a run works. A paused daemon may still ask, but never acts alone.
         let hold = self.actions_paused();
         let mut answered = false;
@@ -1412,7 +1423,7 @@ impl Daemon {
             ))
             .await;
         }
-        let carded = self.redraw(key).await;
+        let carded = self.draw_card(key, !was_pending).await;
         if !answered && !carded && !handled.summary.trim().is_empty() {
             self.tell(&format!(
                 "{}: {}",
@@ -1470,6 +1481,12 @@ impl Daemon {
     /// Draws the conversation's one card: the oldest pending proposal, or the outcome of the
     /// newest one when nothing is pending. Returns true when a pending card is shown.
     async fn redraw(&self, key: &ConversationKey) -> bool {
+        self.draw_card(key, false).await
+    }
+
+    /// Draws the conversation's card. With `new_message`, a pending card is posted as a new message
+    /// instead of updating the old one, which keeps showing how its own proposal ended.
+    async fn draw_card(&self, key: &ConversationKey, new_message: bool) -> bool {
         let pending = self.store.pending_for(key).unwrap_or_default();
         let Ok(Some(conversation)) = self.store.conversation(key) else {
             return false;
@@ -1496,11 +1513,11 @@ impl Daemon {
         if let Some(position) = position {
             card.title.push_str(&position);
         }
-        match self
-            .notifier
-            .show_card(&card, conversation.card.as_ref())
-            .await
-        {
+        let existing = conversation
+            .card
+            .as_ref()
+            .filter(|_| !new_message || pending.is_empty());
+        match self.notifier.show_card(&card, existing).await {
             Ok(at) => {
                 if conversation.card.as_ref() != Some(&at)
                     && let Err(err) = self.store.set_card(key, &at)
@@ -1521,6 +1538,7 @@ impl Daemon {
             ProposalStatus::Rejected,
             ProposalStatus::Expired,
             ProposalStatus::Approved,
+            ProposalStatus::Superseded,
         ] {
             all.extend(
                 self.store
@@ -1808,7 +1826,8 @@ fn card_state(proposal: &Proposal) -> CardState {
         ProposalStatus::Approved => CardState::Working,
         ProposalStatus::Executed => CardState::Done(result),
         ProposalStatus::Failed => CardState::Failed(result),
-        ProposalStatus::Rejected | ProposalStatus::Superseded => CardState::Rejected,
+        ProposalStatus::Rejected => CardState::Rejected,
+        ProposalStatus::Superseded => CardState::Withdrawn,
         ProposalStatus::Expired => CardState::Expired,
         ProposalStatus::Refused => CardState::Refused(proposal.reason.clone()),
     }

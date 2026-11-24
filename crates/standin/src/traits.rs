@@ -303,6 +303,11 @@ pub trait Store {
     /// one live card per conversation.
     fn insert_proposal(&self, proposal: NewProposal) -> Result<Proposal, StoreError>;
 
+    /// Marks the `Pending` proposals of a conversation that other runs made as `Superseded`. A
+    /// finished run's answer replaces whatever earlier runs still had waiting, even when the run
+    /// asks nothing new. Returns how many were superseded.
+    fn supersede_pending(&self, key: &ConversationKey, run_id: Uuid) -> Result<u64, StoreError>;
+
     fn proposal(&self, id: RowId) -> Result<Option<Proposal>, StoreError>;
 
     /// Moves a proposal from `from` to `to`. Returns false and changes nothing when the current

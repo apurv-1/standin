@@ -601,6 +601,9 @@ impl Store for FakeStore {
     fn insert_proposal(&self, _proposal: NewProposal) -> Result<Proposal, StoreError> {
         not_faked("insert_proposal")
     }
+    fn supersede_pending(&self, _key: &ConversationKey, _run_id: Uuid) -> Result<u64, StoreError> {
+        not_faked("supersede_pending")
+    }
     fn proposal(&self, _id: RowId) -> Result<Option<Proposal>, StoreError> {
         not_faked("proposal")
     }
