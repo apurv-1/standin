@@ -156,6 +156,9 @@ The main ones are:
 - `policy`: changes to the defaults above.
   A change can only make an action stricter, except `push_standin_branch`, which may be set to `auto`.
 - `power.keep_awake`: whether to keep the Mac from idling into sleep while it is on power.
+- `claude_bin`: the full path of the `claude` CLI, when it is not in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin` or `/usr/local/bin`.
+  The daemon that Start at Login runs does not see your shell's PATH, so set this when you installed Claude Code under nvm, volta or asdf.
+  `command -v claude` in Terminal prints the path.
 
 An unknown key is an error, so a typo never falls back to a default silently.
 
@@ -163,6 +166,7 @@ An unknown key is an error, so a typo never falls back to a default silently.
 
 Choose Run Doctor in the menu, or run `standin doctor`.
 It checks the config, the tokens and their Slack scopes, the Socket Mode connection, GitLab, the `claude` CLI and power settings, without making any model call.
+While the daemon runs, doctor checks the app token but does not open a second Socket Mode connection, so it cannot take a card tap meant for the daemon.
 
 Then turn on Start at Login in the menu.
 That registers the daemon bundled inside the app as a login item, starts it now, and starts it again at every login.

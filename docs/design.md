@@ -245,8 +245,9 @@ The owner's DM also takes commands: `pause`, `resume`, `status`, `budget`, `log`
   Every other text is data.
 - No Claude run both reads other people's text and holds a tool that writes as the owner.
 - Claude children get a scrubbed environment: no Slack or GitLab tokens, only what the CLI login needs.
-- Secrets live in the macOS Keychain.
+- Secrets live in the macOS Keychain, as generic passwords with the service `standin`, which the owner stores with `security add-generic-password`.
   A `.env` file in the config directory is the fallback on other platforms.
+  A missing-secret error names the exact `security` command for each missing token.
 - Every executed action is written to an append-only audit table.
 - `pause` in the DM, `standin pause`, the menu bar switch, or a `PAUSE` file in the state directory stops all new runs and actions at once.
 
@@ -268,6 +269,13 @@ A locked screen is fine: the daemon keeps running while the screen is locked.
 - `Standin.app`: a small Swift menu bar app.
   It shows status and the pending count, has Pause and Resume, opens the log, and registers the daemon as a login item with `SMAppService`.
   The Rust binary ships inside the app bundle.
+- The daemon starts `STANDIN_CLAUDE_BIN` when set, else `claude_bin` from config.toml, else `claude` on PATH.
+  The app's login item has a fixed PATH and no shell environment, so `claude_bin` is how an app user points it at a `claude` installed under nvm, volta or asdf.
+- One daemon runs per standin home, held by an exclusive lock on `state/daemon.lock`.
+  `standin status` and `standin doctor` probe it with a shared lock, and a starting daemon retries for a second, so a probe never makes it exit.
+- `standin doctor` opens and closes a Socket Mode websocket only when the daemon is not running.
+  Slack spreads envelopes over every open connection and does not redeliver an unacknowledged card tap, so doctor never opens a second connection next to the daemon's.
+- `standin install` waits for an agent it booted out to exit before it bootstraps the new plist, because launchctl refuses the label while the old daemon is still stopping.
 - `scripts/make-dmg.sh` builds the release binary, the app, and a DMG with `hdiutil`.
 - Config lives in `~/Library/Application Support/Standin` on macOS, or in `STANDIN_HOME` when that is set.
   Development runs set `STANDIN_HOME` to the checkout.
