@@ -1009,7 +1009,7 @@ impl Daemon {
                 Err(err) => tracing::error!(error = %err, "could not store a swept mention"),
             }
         }
-        if let Err(err) = intake::mark_swept(self.store.as_ref(), &found, now) {
+        if let Err(err) = intake::mark_swept(self.store.as_ref(), now) {
             tracing::error!(error = %err, "could not move the sweep cursor");
         }
         if added > 0 {

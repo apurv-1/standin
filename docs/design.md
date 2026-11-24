@@ -48,8 +48,10 @@ It needs no public URL.
   standin filters them locally and keeps only messages that mention the owner (`<@U…>`) or a listed group (`<@S…>` or `<!subteam^S…>`).
 - Interactivity: Approve, Edit, Reject and Answer taps on cards.
 
-A safety sweep runs `search.messages` every 30 minutes (`poll.slack_sweep_minutes`) with a 24 hour lookback.
+A safety sweep runs `search.messages` every 30 minutes (`poll.slack_sweep_minutes`) with a 24 hour lookback (`poll.slack_sweep_lookback_hours`).
 It catches anything missed while the socket was down or the Mac was asleep.
+When the last finished sweep is older than the lookback, for example after a weekend with the lid closed, the sweep starts an hour before that last sweep instead.
+It never looks back more than 7 days.
 Events are deduplicated by channel and ts, so a message seen twice is handled once.
 
 ### GitLab, polled

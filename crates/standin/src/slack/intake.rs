@@ -20,8 +20,9 @@
 //! - DMs over `MAX_INSTRUCTION_CHARS` are not instructions; the daemon tells the owner.
 //! - Event keys are `EventKey::slack(channel, ts)` for every delivery, so the socket and the sweep
 //!   deduplicate each other.
-//! - The sweep runs `search.messages` for the owner and each group with a lookback of
-//!   `poll.slack_sweep_lookback_hours`. Slack's `after:` works on whole days and leaves out the
+//! - The sweep runs `search.messages` for the owner and each group. It looks back
+//!   `poll.slack_sweep_lookback_hours`, or further when the last finished sweep is older than
+//!   that (after a long sleep), up to `MAX_SWEEP_CATCH_UP_DAYS`. Slack's `after:` works on whole days and leaves out the
 //!   named day, so the query starts two days back and results are filtered by ts afterwards.
 //!   On the very first sweep, everything found is stored as `Skipped`, so no backlog is worked.
 //!
@@ -44,12 +45,18 @@ use super::{compare_ts, decode_slack_text};
 
 /// Owner DMs longer than this are refused as instructions.
 pub const MAX_INSTRUCTION_CHARS: usize = 4000;
-/// The cursor key holding the ts of the newest message the sweep has seen.
+/// The cursor key holding the time of the last finished sweep, as a Slack ts.
 pub const SWEEP_CURSOR: &str = "slack_sweep_since";
 /// Search results per page.
 pub const SEARCH_PAGE_SIZE: u32 = 100;
-/// A sweep only looks back about a day, so a few pages cover even a busy group.
-pub const MAX_SEARCH_PAGES: u32 = 3;
+/// Pages read per id. A sweep stops at the first result older than its window, so an ordinary
+/// sweep reads one page; the cap only matters when a sweep catches up after days of sleep.
+pub const MAX_SEARCH_PAGES: u32 = 10;
+/// A sweep never looks back further than this, however long the Mac was asleep.
+pub const MAX_SWEEP_CATCH_UP_DAYS: i64 = 7;
+/// How far before the last finished sweep a catch-up sweep starts, because Slack's search index
+/// can lag a little behind new messages.
+const SWEEP_OVERLAP_MINUTES: i64 = 60;
 /// Message text longer than this is not something standin handles.
 const MAX_TEXT: usize = 40_000;
 /// Anything dated further in the future than this did not come from Slack's clock.
@@ -402,6 +409,28 @@ pub fn sweep_query(id: &str, after: Timestamp) -> String {
     format!("<@{id}> after:{day}")
 }
 
+/// Where a sweep at `now` starts looking. It is `lookback_hours` back, or an hour before the last
+/// finished sweep when that is older, so a mention that arrived during a long sleep is still
+/// found. It never starts more than `MAX_SWEEP_CATCH_UP_DAYS` back.
+pub fn sweep_window_start(
+    store: &dyn Store,
+    lookback_hours: u32,
+    now: Timestamp,
+) -> Result<Timestamp, StoreError> {
+    let lookback = now - chrono::Duration::hours(i64::from(lookback_hours));
+    let floor = now - chrono::Duration::days(MAX_SWEEP_CATCH_UP_DAYS);
+    let last = store
+        .cursor(SWEEP_CURSOR)?
+        .as_deref()
+        .and_then(ts_to_time)
+        .map(|at| at - chrono::Duration::minutes(SWEEP_OVERLAP_MINUTES));
+    let start = match last {
+        Some(last) if last < lookback => last,
+        _ => lookback,
+    };
+    Ok(start.max(floor).min(lookback))
+}
+
 /// Runs one safety sweep and returns the events found, already classified. The caller inserts
 /// them; on the first sweep (no `SWEEP_CURSOR` yet) the caller stores them as `Skipped`.
 /// Afterwards the caller calls `mark_swept`.
@@ -412,7 +441,7 @@ pub async fn sweep(
     lookback_hours: u32,
     now: Timestamp,
 ) -> Result<Vec<NewEvent>, IntakeError> {
-    let window_start = now - chrono::Duration::hours(i64::from(lookback_hours));
+    let window_start = sweep_window_start(store, lookback_hours, now)?;
     let after_ts = time_to_ts(window_start);
 
     let mut ids = vec![ctx.owner_user_id.clone()];
@@ -470,33 +499,14 @@ pub fn is_first_sweep(store: &dyn Store) -> Result<bool, StoreError> {
     Ok(store.cursor(SWEEP_CURSOR)?.is_none())
 }
 
-/// Records a finished sweep: the cursor moves to the newest ts among `events`, and never back.
-/// When nothing was found it is set to `now`, so a first sweep that found nothing still counts.
-pub fn mark_swept(
-    store: &dyn Store,
-    events: &[NewEvent],
-    now: Timestamp,
-) -> Result<(), StoreError> {
-    let newest = events
-        .iter()
-        .filter_map(|e| match &e.payload {
-            EventPayload::SlackMention(m) => Some(m.message.ts.clone()),
-            EventPayload::OwnerDm(dm) => Some(dm.ts.clone()),
-            _ => None,
-        })
-        .max_by(|a, b| compare_ts(a, b));
+/// Records a finished sweep: the cursor moves to `now`, the time the sweep ran, and never back.
+/// The next sweep starts from here when the gap is longer than the lookback.
+pub fn mark_swept(store: &dyn Store, now: Timestamp) -> Result<(), StoreError> {
+    let now = time_to_ts(now);
     let current = store.cursor(SWEEP_CURSOR)?.filter(|c| is_ts(c));
-    let next = match (newest, current) {
-        (Some(n), Some(c)) => {
-            if compare_ts(&n, &c).is_gt() {
-                n
-            } else {
-                c
-            }
-        }
-        (Some(n), None) => n,
-        (None, Some(c)) => c,
-        (None, None) => time_to_ts(now),
+    let next = match current {
+        Some(c) if compare_ts(&c, &now).is_gt() => c,
+        _ => now,
     };
     store.set_cursor(SWEEP_CURSOR, &next)
 }
@@ -1109,24 +1119,67 @@ mod tests {
         assert!(searches[0].0.ends_with("after:2023-11-12"));
 
         assert!(is_first_sweep(&store).unwrap());
-        mark_swept(&store, &events, now).unwrap();
+        mark_swept(&store, now).unwrap();
         assert!(!is_first_sweep(&store).unwrap());
         assert_eq!(
             store.cursor(SWEEP_CURSOR).unwrap().as_deref(),
-            Some("1700000500.000100")
+            Some("1700000600.000000")
         );
         // The cursor never moves back.
-        mark_swept(&store, &events[..1], now).unwrap();
+        mark_swept(&store, now - chrono::Duration::hours(1)).unwrap();
         assert_eq!(
             store.cursor(SWEEP_CURSOR).unwrap().as_deref(),
-            Some("1700000500.000100")
+            Some("1700000600.000000")
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_sweep_after_a_long_sleep_reaches_back_to_the_last_sweep() {
+        let mut api = FakeSlack::default();
+        api.names.insert("U0PRIYA".into(), "Priya".into());
+        let now = now();
+        let hours = |h: i64| now - chrono::Duration::hours(h);
+        // The last sweep ran 63 hours ago, before the lid closed for the weekend.
+        let store = FakeStore::default();
+        mark_swept(&store, hours(63)).unwrap();
+        let friday = time_to_ts(hours(62));
+        let too_old = time_to_ts(hours(70));
+        api.search_results.borrow_mut().insert(
+            format!("<@{OWNER}>"),
+            vec![SearchPage {
+                messages: vec![
+                    found(&friday, "U0PRIYA", &format!("<@{OWNER}> look")),
+                    found(&too_old, "U0PRIYA", &format!("<@{OWNER}> old")),
+                ],
+                page: 1,
+                pages: 1,
+            }],
+        );
+        let ctx = IntakeContext {
+            group_ids: Vec::new(),
+            ..ctx()
+        };
+        let events = sweep(&api, &store, &ctx, 24, now).await.unwrap();
+        let keys: Vec<_> = events.iter().map(|e| e.key.0.clone()).collect();
+        assert_eq!(keys, [format!("slack:C0DEV:{friday}")]);
+
+        // A sweep never reaches back further than a week.
+        let ancient = FakeStore::default();
+        mark_swept(&ancient, now - chrono::Duration::days(30)).unwrap();
+        assert_eq!(
+            sweep_window_start(&ancient, 24, now).unwrap(),
+            now - chrono::Duration::days(MAX_SWEEP_CATCH_UP_DAYS)
+        );
+        // A recent sweep keeps the ordinary lookback.
+        let recent = FakeStore::default();
+        mark_swept(&recent, hours(1)).unwrap();
+        assert_eq!(sweep_window_start(&recent, 24, now).unwrap(), hours(24));
     }
 
     #[test]
     fn an_empty_first_sweep_still_counts() {
         let store = FakeStore::default();
-        mark_swept(&store, &[], now()).unwrap();
+        mark_swept(&store, now()).unwrap();
         assert_eq!(
             store.cursor(SWEEP_CURSOR).unwrap().as_deref(),
             Some("1700000600.000000")
