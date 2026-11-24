@@ -39,9 +39,6 @@ pub type RowId = i64;
 /// Owner DMs skip this wait and start at once.
 pub const BURST_QUIET: Duration = Duration::from_secs(90);
 
-/// After this much silence in the owner's DM with the bot, the next DM starts a new conversation.
-pub const DM_SPLIT_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
-
 /// A Claude session is retired after this long without activity.
 pub const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -128,7 +125,7 @@ pub struct Actor {
 /// The string form is stable and stored in SQLite:
 /// - `slack:<channel>:<thread_ts>` for a Slack thread (a top-level message is its own thread root),
 /// - `dm:<channel>:<opened_ts>` for the owner's DM with the bot, where `opened_ts` is the ts of the
-///   first DM after at least `DM_SPLIT_AFTER` of silence,
+///   first DM of a local calendar day,
 /// - `gitlab:<project path>!<iid>` for a merge request,
 /// - `gitlab:<project path>#<iid>` for an issue (GitLab todos can point at issues).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

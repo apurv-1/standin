@@ -285,7 +285,7 @@ pub trait Store {
     fn conversation(&self, key: &ConversationKey) -> Result<Option<Conversation>, StoreError>;
 
     /// The newest owner DM conversation on this channel, used to decide whether a DM continues it
-    /// or starts a new one after `DM_SPLIT_AFTER`.
+    /// or starts the new day's one.
     fn latest_owner_dm(&self, channel: &str) -> Result<Option<Conversation>, StoreError>;
 
     /// Stores the session to resume next time, or clears it with `None`. Does nothing when the

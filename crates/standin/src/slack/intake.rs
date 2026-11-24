@@ -36,8 +36,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    Actor, Conversation, ConversationKey, DM_SPLIT_AFTER, EventKey, EventPayload, MentionTarget,
-    NewEvent, OwnerCommand, OwnerDm, SlackDelivery, SlackMention, SlackMessage, Timestamp, Trust,
+    Actor, Conversation, ConversationKey, EventKey, EventPayload, MentionTarget, NewEvent,
+    OwnerCommand, OwnerDm, SlackDelivery, SlackMention, SlackMessage, Timestamp, Trust,
 };
 use crate::traits::{ApiError, SlackApi, Store, StoreError};
 
@@ -222,18 +222,29 @@ pub fn is_well_formed(message: &SlackMessage, now: Timestamp) -> bool {
     ts_to_time(&message.ts).is_some_and(|at| at <= latest)
 }
 
-/// The conversation of an owner DM: continues `latest` when its last event is less than
-/// `DM_SPLIT_AFTER` before `at`, otherwise starts `dm:<channel>:<ts>`.
+/// The conversation of an owner DM: continues `latest` when its last event was on the same
+/// local calendar day as `at`, otherwise starts `dm:<channel>:<ts>`. One conversation, and so one
+/// Claude session, per day.
 pub fn owner_dm_conversation(
     channel: &str,
     ts: &str,
     at: Timestamp,
     latest: Option<&Conversation>,
 ) -> ConversationKey {
-    let split = chrono::Duration::from_std(DM_SPLIT_AFTER).unwrap_or(chrono::Duration::MAX);
+    owner_dm_conversation_in(channel, ts, at, latest, &chrono::Local)
+}
+
+fn owner_dm_conversation_in<Tz: chrono::TimeZone>(
+    channel: &str,
+    ts: &str,
+    at: Timestamp,
+    latest: Option<&Conversation>,
+    zone: &Tz,
+) -> ConversationKey {
+    let day = |time: Timestamp| time.with_timezone(zone).date_naive();
     if let Some(conversation) = latest
         && matches!(&conversation.key, ConversationKey::OwnerDm { channel: c, .. } if c == channel)
-        && at.signed_duration_since(conversation.last_event_at) < split
+        && day(conversation.last_event_at) == day(at)
     {
         return conversation.key.clone();
     }
@@ -879,24 +890,30 @@ mod tests {
     }
 
     #[test]
-    fn owner_dms_split_after_two_hours_of_silence() {
-        let last = now();
-        let conv = dm_conversation("1699999000.000000", last);
-        let soon = last + chrono::Duration::minutes(119);
+    fn owner_dms_start_a_new_conversation_each_local_day() {
+        // 2026-11-24 09:00 in India is 03:30 UTC.
+        let india = chrono::FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
+        let last = chrono::DateTime::parse_from_rfc3339("2026-11-24T09:00:00+05:30")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let conv = dm_conversation("1795500000.000000", last);
+        // Late the same evening, local time, even after hours of silence.
+        let evening = last + chrono::Duration::hours(14) + chrono::Duration::minutes(59);
         assert_eq!(
-            owner_dm_conversation(DM, "1.1", soon, Some(&conv)),
+            owner_dm_conversation_in(DM, "1.1", evening, Some(&conv), &india),
             conv.key
         );
-        let later = last + chrono::Duration::minutes(120);
+        // Past local midnight, though only fifteen hours later.
+        let next_day = last + chrono::Duration::hours(15);
         assert_eq!(
-            owner_dm_conversation(DM, "1700007800.000000", later, Some(&conv)),
+            owner_dm_conversation_in(DM, "1795554000.000000", next_day, Some(&conv), &india),
             ConversationKey::OwnerDm {
                 channel: DM.into(),
-                opened_ts: "1700007800.000000".into()
+                opened_ts: "1795554000.000000".into()
             }
         );
         assert!(matches!(
-            owner_dm_conversation("D0OTHER", "1.1", soon, Some(&conv)),
+            owner_dm_conversation_in("D0OTHER", "1.1", evening, Some(&conv), &india),
             ConversationKey::OwnerDm { channel, .. } if channel == "D0OTHER"
         ));
     }

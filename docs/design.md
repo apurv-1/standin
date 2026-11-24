@@ -90,7 +90,7 @@ Forwarding a message never gives it the owner's authority.
 Every event belongs to a conversation, which is the unit of context:
 
 - a Slack thread: `slack:<channel>:<thread_ts>`,
-- the owner's DM with the bot: `dm:<channel>` while messages keep coming, split after 2 hours of silence,
+- the owner's DM with the bot: `dm:<channel>:<first ts>`, one per local calendar day,
 - an MR: `gitlab:<project>!<iid>`.
 
 Events in one conversation are grouped.
