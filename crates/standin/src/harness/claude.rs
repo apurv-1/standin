@@ -49,6 +49,9 @@ use crate::traits::{Harness, HarnessError, HarnessInit, LocalFuture};
 /// Overrides the `claude` binary.
 pub const BIN_ENV: &str = "STANDIN_CLAUDE_BIN";
 /// A stuck child gets this long after SIGTERM before SIGKILL.
+/// The setting sources an owner lane run and the startup probe load: the owner's user settings
+/// only, never the project or local settings of a checked out repository.
+pub const OWNER_SETTING_SOURCES: &str = "user";
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
 /// Caps captured output, so a runaway child cannot fill memory.
 pub const MAX_OUTPUT_BYTES: usize = 20 * 1024 * 1024;
@@ -180,6 +183,11 @@ pub fn build_args(request: &RunRequest) -> Vec<String> {
             disallowed_tools,
             writable_dir,
         } => {
+            // Only the owner's own user settings load. Project and local settings come from the
+            // checked out repository, which other people write, and could add hooks, allow rules
+            // or MCP servers.
+            args.push("--setting-sources".into());
+            args.push(OWNER_SETTING_SOURCES.into());
             args.push("--settings".into());
             args.push(sandbox_settings(writable_dir).to_string());
             args.push("--permission-mode".into());
@@ -220,6 +228,8 @@ pub fn probe_args() -> Vec<String> {
         "--max-turns",
         "1",
         "--no-session-persistence",
+        "--setting-sources",
+        OWNER_SETTING_SOURCES,
     ]
     .iter()
     .map(|arg| (*arg).to_owned())
@@ -986,12 +996,8 @@ mod tests {
             value_of(&args, "--disallowedTools"),
             Some("mcp__s__slack_send_message")
         );
-        for flag in [
-            "--setting-sources",
-            "--strict-mcp-config",
-            "--mcp-config",
-            "--tools",
-        ] {
+        assert_eq!(value_of(&args, "--setting-sources"), Some("user"));
+        for flag in ["--strict-mcp-config", "--mcp-config", "--tools"] {
             assert!(!args.iter().any(|a| a == flag), "{flag}");
         }
     }
@@ -1596,7 +1602,7 @@ sleep 60"#
         let args = fake.read("args");
         assert!(args.contains("stream-json"));
         assert!(args.contains("--no-session-persistence"));
-        assert!(!args.contains("--setting-sources"));
+        assert!(args.contains("--setting-sources\nuser\n"));
     }
 
     #[tokio::test]
