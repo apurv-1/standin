@@ -6,8 +6,10 @@ import StandinCore
 /// the CLI never disagree about the status.
 @MainActor
 final class AppModel: ObservableObject {
-    /// How often the status is read. This is the app's only background work.
+    /// How often the status is read, and the daemon started again when it is down.
     static let pollInterval: UInt64 = 30
+    /// How long a start waits for the daemon to report itself running.
+    static let startWait = 15
 
     @Published private(set) var summary = MenuSummary(error: "Reading the status...")
     @Published private(set) var report: StatusReport?
@@ -54,10 +56,32 @@ final class AppModel: ObservableObject {
 
     // MARK: - Status
 
+    /// Quitting the app stops the daemon, so while the app is open it keeps the daemon running.
+    /// A start can find the daemon from the last quit still finishing its shutdown, which makes
+    /// the start do nothing, so every poll that finds the daemon down starts it again.
     private func pollForever() async {
+        await keepDaemonRunning()
         while !Task.isCancelled {
-            await refresh()
             try? await Task.sleep(nanoseconds: AppModel.pollInterval * 1_000_000_000)
+            await refresh()
+            if loginItem == .enabled, report?.daemonRunning == false {
+                await keepDaemonRunning()
+            }
+        }
+    }
+
+    /// Starts the daemon when Start at Login is on, then reads the status every second until it
+    /// is up, for at most `startWait` seconds, so the menu does not show it as down while it starts.
+    private func keepDaemonRunning() async {
+        guard LoginItem.state == .enabled else {
+            await refresh()
+            return
+        }
+        _ = await Task.detached(priority: .utility) { LoginItem.startDaemon() }.value
+        for _ in 0..<AppModel.startWait {
+            await refresh()
+            if report?.daemonRunning == true { return }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
     }
 

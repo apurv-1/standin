@@ -3,6 +3,7 @@ import StandinCore
 
 /// A menu bar item with no Dock icon (`LSUIElement` in Info.plist) and no windows.
 struct StandinApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = AppModel()
 
     var body: some Scene {
@@ -12,6 +13,14 @@ struct StandinApp: App {
             MenuBarLabel(model: model)
         }
         .menuBarExtraStyle(.menu)
+    }
+}
+
+/// Stops the daemon on every way out of the app: the Quit item, Cmd-Q, Activity Monitor's Quit,
+/// or logout. While the app is open it keeps the daemon running; see `AppModel.pollForever`.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        LoginItem.stopDaemon()
     }
 }
 

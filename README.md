@@ -176,10 +176,13 @@ macOS may ask you to allow it in System Settings, Login Items.
 
 The menu shows whether standin is running or paused, the number of cards waiting for you, the queue, and the runs and spend of the last 24 hours.
 It has Pause and Resume, Open Log, Open Config Folder, Run Doctor, and the Start at Login switch.
-It reads the status by running `standin status --json` every 30 seconds and does nothing else in the background.
+It reads the status by running `standin status --json` every 30 seconds, and starts the daemon when that shows it stopped.
 
-Quitting the app does not stop the daemon.
-Turning off Start at Login stops it.
+Quitting the app stops the daemon, and opening the app starts it again.
+While the app is open, it starts the daemon again whenever it finds it stopped.
+At login the daemon starts on its own, without the app.
+Turning off Start at Login stops the daemon and keeps it from starting at login.
+A daemon installed with `standin install` is separate, and the app never starts or stops it.
 
 The command line offers the same: `standin status`, `standin pause`, `standin resume` and `standin doctor`.
 The binary is at `/Applications/Standin.app/Contents/Helpers/standin`, and you can link it into your `PATH`.

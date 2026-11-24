@@ -274,6 +274,9 @@ A locked screen is fine: the daemon keeps running while the screen is locked.
 - `standin`: one Rust binary with subcommands `daemon`, `mcp-read`, `doctor`, `status`, `pause`, `resume`, `install`, `uninstall`.
 - `Standin.app`: a small Swift menu bar app.
   It shows status and the pending count, has Pause and Resume, opens the log, and registers the daemon as a login item with `SMAppService`.
+  Quitting the app sends the daemon SIGTERM through `launchctl kill`, and opening the app runs `launchctl kickstart`.
+  The daemon exits with status 0 on SIGTERM, and its KeepAlive restarts it only after a failed exit, so it stays stopped until the app opens again or the next login.
+  While the app is open, every status poll that finds the daemon stopped runs `launchctl kickstart` again, because a start sent while the last daemon was still shutting down does nothing.
   The Rust binary ships inside the app bundle.
 - The daemon starts `STANDIN_CLAUDE_BIN` when set, else `claude_bin` from config.toml, else `claude` on PATH.
   The app's login item has a fixed PATH and no shell environment, so `claude_bin` is how an app user points it at a `claude` installed under nvm, volta or asdf.
