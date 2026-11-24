@@ -34,6 +34,8 @@ export interface Config {
     userToken: string;
     /** Slack user id of the owner, for example "U012ABC". Only this user can approve. */
     ownerUserId: string;
+    /** Slack user group ids, for example "S012ABC", whose mentions also count as mentions of the owner. */
+    groupIds: string[];
   };
   policy: Record<ActionKind, Policy>;
   poll: { gitlabSeconds: number; slackSeconds: number };
@@ -211,7 +213,8 @@ export interface EventPayloads {
   owner_instruction: { text: string; ts: string };
 }
 
-export type EventStatus = 'new' | 'processing' | 'done' | 'failed';
+/** "skipped" marks something that already existed when standin first polled. It is remembered but never handled. */
+export type EventStatus = 'new' | 'processing' | 'done' | 'failed' | 'skipped';
 
 /**
  * A thing that happened and needs the agent.
@@ -352,8 +355,13 @@ export type Proposal = ProposalDraft & {
 
 /** SQLite-backed state. All methods are synchronous (node:sqlite). */
 export interface Store {
-  /** Inserts a new event. Returns null when `dedupeKey` already exists. */
-  insertEvent<K extends EventKind>(kind: K, dedupeKey: string, payload: EventPayloads[K]): StandinEvent | null;
+  /** Inserts an event, "new" unless told otherwise. Returns null when `dedupeKey` already exists. */
+  insertEvent<K extends EventKind>(
+    kind: K,
+    dedupeKey: string,
+    payload: EventPayloads[K],
+    status?: 'new' | 'skipped',
+  ): StandinEvent | null;
   /** True when an event with this `dedupeKey` exists, in any status. */
   hasEvent(dedupeKey: string): boolean;
   countEvents(status: EventStatus): number;

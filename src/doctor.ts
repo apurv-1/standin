@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebClient } from '@slack/web-api';
@@ -112,8 +112,11 @@ export async function doctor(): Promise<boolean> {
       `set user.name and user.email in your git config so they apply under ${loaded.stateDir}, for example with includeIf "gitdir:${loaded.stateDir}/"`,
       async () => {
         // includeIf "gitdir:" conditions match on the git dir, so resolve the identity where the managed clones live.
-        // The directory does not have to exist.
-        const env: NodeJS.ProcessEnv = { ...process.env, GIT_DIR: join(loaded.stateDir, 'repos', 'doctor.git') };
+        // The git dir itself does not have to exist, but git rejects it when its parent is missing, as on a fresh install.
+        // The daemon creates the same folders on its first run.
+        const reposRoot = join(loaded.stateDir, 'repos');
+        mkdirSync(reposRoot, { recursive: true, mode: 0o700 });
+        const env: NodeJS.ProcessEnv = { ...process.env, GIT_DIR: join(reposRoot, 'doctor.git') };
         delete env.GIT_WORK_TREE;
         const { stdout } = await run('git', ['var', 'GIT_COMMITTER_IDENT'], { env, timeout: 15_000 });
         const ident = parseIdent(stdout);

@@ -35,7 +35,7 @@ function remoteSha(branch: string): string {
 function makeConfig(): Config {
   return {
     gitlab: { host: 'gitlab.example.com', token: 'x' },
-    slack: { botToken: 'x', appToken: 'x', userToken: 'x', ownerUserId: 'U1' },
+    slack: { botToken: 'x', appToken: 'x', userToken: 'x', ownerUserId: 'U1', groupIds: [] },
     policy: {
       mr_push_fix: 'ask',
       mr_approve: 'ask',

@@ -11,7 +11,7 @@ It runs on your machine, uses your existing Claude Code login, and asks you in a
 | Someone leaves unresolved comments on your MR | A fix commit, plus a reply for each thread | Pushes the fix on its own. Asks before posting the replies. A fix that touches CI configuration or a lockfile waits for you. |
 | The pipeline fails on your MR | A fix commit based on the failed job logs | Pushes the fix on its own. |
 | You are mentioned on a GitLab MR or issue | A reply draft. When no reply is needed, the todo is marked done. | Asks you. |
-| You are mentioned in Slack | A reply draft, written after reading the thread | Asks you. |
+| You, or a Slack user group you list, are mentioned in Slack | A reply draft, written after reading the thread. A group mention that needs no answer from you gets no draft. | Asks you. |
 | You DM the standin bot an instruction | A Slack message to a channel or a person, or a new merge request in one of your repositories | Always asks you. See [Instructions by DM](#instructions-by-dm). |
 
 "Asks you" means a Slack DM from the standin bot with **Approve**, **Reject**, and **Edit** buttons.
@@ -65,11 +65,15 @@ The Slack connector must be connected to your Claude account (the claude.ai conn
 
 ### 2. Configure
 
+Both config files live in the standin checkout, next to the code.
+git ignores them, so your member ID and tokens never get committed.
+To keep them somewhere else, set `STANDIN_CONFIG_DIR` to that folder.
+
 ```bash
-mkdir -p ~/.config/standin && cp config.example.json ~/.config/standin/config.json
+cp config.example.json config.json
 ```
 
-Edit `~/.config/standin/config.json` and set `slack.ownerUserId` to your Slack member ID.
+Edit `config.json` and set `slack.ownerUserId` to your Slack member ID.
 You find it in Slack under your profile, in the three-dot menu, as **Copy member ID**.
 
 The example sets `workDir` to `~/code`.
@@ -78,7 +82,7 @@ Point it at the folder that holds your repositories, or set it to `null` if you 
 The example sets `git.signingKey` to `~/.ssh/id_ed25519.pub`, so commits are signed with that key.
 Point it at your own SSH public key, or set it to `null` for unsigned commits.
 
-Put the secrets in `~/.config/standin/.env` and make the file private:
+Put the secrets in `.env` in the same folder and make the file private:
 
 ```
 SLACK_BOT_TOKEN=xoxb-...
@@ -87,7 +91,7 @@ SLACK_USER_TOKEN=xoxp-...
 ```
 
 ```bash
-chmod 600 ~/.config/standin/.env
+chmod 600 .env
 ```
 
 `GITLAB_TOKEN` is optional.
@@ -170,6 +174,7 @@ While standin is paused, an instruction is queued and starts after `resume`.
 | --- | --- | --- |
 | `gitlab.host` | `gitlab.com` | GitLab host name, without scheme or path. |
 | `slack.ownerUserId` | required | Your Slack member ID. Only this user can approve. |
+| `slack.groupIds` | `[]` | Slack user group IDs, for example `["S012ABC"]`, whose mentions also count as mentions of you. Search Slack for a message that mentions the group: it shows the group as `<@S...>`. |
 | `policy.mr_push_fix` | `auto` | Push fix commits to your own MR branches. |
 | `policy.mr_approve` | `auto` | Approve MRs that passed both review passes clean. |
 | `policy.mr_review_comments` | `ask` | Post review findings. |
@@ -184,7 +189,7 @@ While standin is paused, an instruction is queued and starts after `resume`.
 | `models.triage` / `models.work` | `haiku` / `opus` | Model for Slack polling, and for reviews, fixes, and drafts. |
 | `git.signingKey` | `null` | Path to an SSH public key. When set, commits are signed with it. |
 | `projects` | `[]` | Project path prefixes standin may act on. Empty means all. |
-| `stateDir` | `~/.local/state/standin` | Directory for the database, managed clones, worktrees, and the log. Absolute, or starting with `~/`. |
+| `stateDir` | `.state` in the standin checkout | Directory for the database, managed clones, worktrees, and the log. git ignores it. Absolute, or starting with `~/`. |
 | `workDir` | `null` | Folder that holds your repositories, for example `~/code`. A DM instruction names a repository by its folder name there. Absolute, or starting with `~/`. `null` turns repository instructions off. |
 
 Set any policy to `ask` to get a button for it, or to `auto` to let it run.

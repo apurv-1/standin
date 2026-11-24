@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { log } from './log.ts';
 import type { ActionKind, Config, Policy } from './types.ts';
 
@@ -25,7 +26,7 @@ const DEFAULT_POLICY: Record<ActionKind, Policy> = {
 
 const SECTIONS = {
   gitlab: ['host'],
-  slack: ['ownerUserId'],
+  slack: ['ownerUserId', 'groupIds'],
   policy: Object.keys(DEFAULT_POLICY),
   poll: ['gitlabSeconds', 'slackSeconds'],
   limits: ['agentRunsPerDay', 'fixAttemptsPerMr', 'runBudgetUsd'],
@@ -49,8 +50,11 @@ function expandTilde(path: string, env: NodeJS.ProcessEnv): string {
   return path;
 }
 
+/** The standin checkout, so config.json and .env live next to the code that reads them. */
+const REPO_DIR = fileURLToPath(new URL('..', import.meta.url));
+
 export function configDir(env: NodeJS.ProcessEnv = process.env): string {
-  return env.STANDIN_CONFIG_DIR || join(homeDir(env), '.config', 'standin');
+  return env.STANDIN_CONFIG_DIR || REPO_DIR;
 }
 
 /** Returns the file text, or null when the file does not exist. Other read errors are thrown. */
@@ -198,6 +202,16 @@ export function loadConfig(options: LoadConfigOptions = {}): Config {
     problems.push('slack.ownerUserId must be a Slack member id, for example "U012ABC"');
   }
 
+  let groupIds: string[] = [];
+  if (slackRaw.groupIds !== undefined) {
+    // The ids go into a search query, so anything but a plain group id is refused.
+    if (Array.isArray(slackRaw.groupIds) && slackRaw.groupIds.every((id) => typeof id === 'string' && /^S[A-Z0-9]+$/.test(id))) {
+      groupIds = [...new Set(slackRaw.groupIds as string[])];
+    } else {
+      problems.push('slack.groupIds must be a list of Slack user group ids, for example ["S012ABC"]');
+    }
+  }
+
   const policy = { ...DEFAULT_POLICY };
   for (const kind of Object.keys(DEFAULT_POLICY) as ActionKind[]) {
     const value = policyRaw[kind];
@@ -248,7 +262,7 @@ export function loadConfig(options: LoadConfigOptions = {}): Config {
   }
 
   const stateDir = absolutePath(
-    read(root, 'stateDir', 'stateDir', env.STANDIN_STATE_DIR || '~/.local/state/standin', nonEmptyString, 'a non-empty path'),
+    read(root, 'stateDir', 'stateDir', env.STANDIN_STATE_DIR || join(REPO_DIR, '.state'), nonEmptyString, 'a non-empty path'),
     'stateDir',
   );
 
@@ -304,7 +318,7 @@ export function loadConfig(options: LoadConfigOptions = {}): Config {
 
   return {
     gitlab: { host, token: gitlabTokenValue },
-    slack: { botToken, appToken, userToken, ownerUserId },
+    slack: { botToken, appToken, userToken, ownerUserId, groupIds },
     policy,
     poll,
     limits,

@@ -23,7 +23,7 @@ const WORKTREE = join(tmpdir(), 'standin-test-worktree');
 
 const config: Config = {
   gitlab: { host: 'gitlab.example', token: 't' },
-  slack: { botToken: 'b', appToken: 'a', userToken: 'u', ownerUserId: 'U1' },
+  slack: { botToken: 'b', appToken: 'a', userToken: 'u', ownerUserId: 'U1', groupIds: [] },
   policy: {
     mr_push_fix: 'auto',
     mr_approve: 'auto',
@@ -483,6 +483,19 @@ test('slack mention: drafts a thread reply with slack-read access, or nothing', 
   assert.match(SLACK_READ_PREAMBLE, /^Before anything else, call the ToolSearch tool with the query "slack search"/);
   assert.ok((h.requests[0]?.schema as { required: string[] }).required.includes('toolError'));
   assert.match(h.requests[0]?.prompt ?? '', /<untrusted [^>]+>\n<@U1> is this done\?\n<\/untrusted/);
+});
+
+test('slack mention: tells the agent about group mentions only when groups are configured', async () => {
+  const plain = harness({ outputs: [noReply] });
+  await handleEvent(event('slack_mention', { mention }), plain.deps);
+  assert.doesNotMatch(plain.requests[0]?.prompt ?? '', /user group/);
+
+  const grouped = harness({ outputs: [noReply] });
+  grouped.deps = { ...grouped.deps, config: { ...config, slack: { ...config.slack, groupIds: ['S0UI'] } } };
+  await handleEvent(event('slack_mention', { mention }), grouped.deps);
+  const prompt = grouped.requests[0]?.prompt ?? '';
+  assert.match(prompt, /user group the owner belongs to \(<@S0UI>\)/);
+  assert.match(prompt, /Announcements, FYIs, cc lists/);
 });
 
 test('mention: malformed agent output is rejected', async () => {

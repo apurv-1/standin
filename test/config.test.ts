@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type { TestContext } from 'node:test';
 import { configDir, loadConfig } from '../src/config.ts';
 import { log } from '../src/log.ts';
@@ -34,7 +35,7 @@ function setup(t: TestContext, config?: unknown, envFile?: string): Setup {
     writeFileSync(join(dir, 'config.json'), typeof config === 'string' ? config : JSON.stringify(config));
   }
   if (envFile !== undefined) writeFileSync(join(dir, '.env'), envFile, { mode: 0o600 });
-  return { home, dir, env: { HOME: home } };
+  return { home, dir, env: { HOME: home, STANDIN_CONFIG_DIR: dir } };
 }
 
 function captureStderr(t: TestContext): string[] {
@@ -55,8 +56,8 @@ function loadError(fn: () => unknown): string {
   throw new Error('expected loadConfig to throw');
 }
 
-test('configDir uses STANDIN_CONFIG_DIR, else ~/.config/standin', () => {
-  assert.equal(configDir({ HOME: '/home/someone' }), '/home/someone/.config/standin');
+test('configDir uses STANDIN_CONFIG_DIR, else the standin checkout', () => {
+  assert.equal(configDir({ HOME: '/home/someone' }), fileURLToPath(new URL('..', import.meta.url)));
   assert.equal(configDir({ HOME: '/home/someone', STANDIN_CONFIG_DIR: '/etc/standin' }), '/etc/standin');
 });
 
@@ -64,14 +65,14 @@ test('applies every default when only ownerUserId is set', (t) => {
   const { home, env } = setup(t, { slack: { ownerUserId: 'U012ABC' } }, ENV_FILE);
   assert.deepEqual(loadConfig({ env, glabToken: noGlab }), {
     gitlab: { host: 'gitlab.com', token: 'glpat-file' },
-    slack: { botToken: 'xoxb-file', appToken: 'xapp-file', userToken: 'xoxp-file', ownerUserId: 'U012ABC' },
+    slack: { botToken: 'xoxb-file', appToken: 'xapp-file', userToken: 'xoxp-file', ownerUserId: 'U012ABC', groupIds: [] },
     policy: { mr_push_fix: 'auto', mr_approve: 'auto', mr_review_comments: 'ask', gitlab_note: 'ask', slack_reply: 'ask', mr_open: 'ask' },
     poll: { gitlabSeconds: 60, slackSeconds: 300 },
     limits: { agentRunsPerDay: 500, fixAttemptsPerMr: 3, runBudgetUsd: 5 },
     models: { triage: 'haiku', work: 'opus' },
     git: { signingKey: null },
     projects: [],
-    stateDir: join(home, '.local', 'state', 'standin'),
+    stateDir: join(fileURLToPath(new URL('..', import.meta.url)), '.state'),
     workDir: null,
   });
 });
@@ -116,11 +117,10 @@ test('config.example.json is valid and matches the defaults', (t) => {
   const fromDefaults = loadConfig({ env: minimal.env, glabToken: noGlab });
 
   assert.equal(fromExample.git.signingKey, join(withExample.home, '.ssh', 'id_ed25519.pub'));
-  assert.equal(fromExample.stateDir, join(withExample.home, '.local', 'state', 'standin'));
   assert.equal(fromExample.workDir, join(withExample.home, 'code'));
   assert.deepEqual(
-    { ...fromExample, git: { signingKey: null }, stateDir: '', workDir: null },
-    { ...fromDefaults, stateDir: '' },
+    { ...fromExample, git: { signingKey: null }, workDir: null },
+    fromDefaults,
   );
 });
 
@@ -227,6 +227,16 @@ test('lists every problem in one error and never prints a token value', (t) => {
   for (const problem of expected) assert.ok(message.includes(`  - ${problem}`), `missing problem: ${problem}\n${message}`);
   assert.ok(message.startsWith(`standin configuration has ${expected.length} problem(s):\n`), message);
   assert.doesNotMatch(message, /secret/);
+});
+
+test('reads slack.groupIds, drops duplicates, and rejects anything but group ids', (t) => {
+  const good = setup(t, { slack: { ownerUserId: 'U012ABC', groupIds: ['S01EXAMPLE1', 'S01EXAMPLE1', 'S03M5MG69U1'] } }, ENV_FILE);
+  assert.deepEqual(loadConfig({ env: good.env, glabToken: noGlab }).slack.groupIds, ['S01EXAMPLE1', 'S03M5MG69U1']);
+
+  for (const groupIds of ['S01EXAMPLE1', ['@ui'], ['S1 after:2020-01-01'], [42]]) {
+    const bad = setup(t, { slack: { ownerUserId: 'U012ABC', groupIds } }, ENV_FILE);
+    assert.match(loadError(() => loadConfig({ env: bad.env, glabToken: noGlab })), /slack\.groupIds must be a list of Slack user group ids/);
+  }
 });
 
 test('rejects an ownerUserId that is not a Slack member id', (t) => {

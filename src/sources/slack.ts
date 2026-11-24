@@ -98,7 +98,7 @@ function parseMention(value: unknown): SlackMention | null {
   };
 }
 
-function buildPrompt(ownerUserId: string, cursor: string): string {
+export function buildPrompt(ownerUserId: string, groupIds: string[], cursor: string): string {
   const seconds = Number(cursor.split('.')[0]);
   const cursorIso = new Date(seconds * 1000).toISOString();
   // Slack's "after:" filter works on whole days and excludes the named day, so search from two days back.
@@ -106,9 +106,13 @@ function buildPrompt(ownerUserId: string, cursor: string): string {
   return [
     SLACK_READ_PREAMBLE,
     '',
-    `Find Slack messages that mention the user <@${ownerUserId}>.`,
+    groupIds.length === 0
+      ? `Find Slack messages that mention the user <@${ownerUserId}>.`
+      : `Find Slack messages that mention the user <@${ownerUserId}> or any of the user groups ${groupIds.map((id) => `<@${id}>`).join(', ')}.`,
     '',
-    `Use the Slack search tool for public and private channels with the query "<@${ownerUserId}> after:${searchFrom}".`,
+    'Use the Slack search tool for public and private channels, once for each of these queries:',
+    ...[ownerUserId, ...groupIds].map((id) => `- "<@${id}> after:${searchFrom}"`),
+    'Return a message only once, even when it matches more than one query.',
     `Keep only messages whose timestamp id (ts) is greater than ${cursor}, which is ${cursorIso}.`,
     `Leave out every message written by ${ownerUserId}.`,
     `If more than ${MAX_MENTIONS} messages remain, return only the ${MAX_MENTIONS} oldest. Order the result oldest first.`,
@@ -144,7 +148,7 @@ export async function pollSlack(deps: Deps): Promise<number> {
   mkdirSync(config.stateDir, { recursive: true });
   const output = await deps.runAgent<unknown>({
     label: 'slack-poll',
-    prompt: buildPrompt(config.slack.ownerUserId, cursor),
+    prompt: buildPrompt(config.slack.ownerUserId, config.slack.groupIds, cursor),
     schema: SCHEMA,
     cwd: config.stateDir,
     model: config.models.triage,

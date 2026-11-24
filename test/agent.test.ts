@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { AgentAbortedError, AgentBudgetError, SLACK_READ_PREAMBLE, buildArgs, createRunAgent } from '../src/agent.ts';
-import { pollSlack } from '../src/sources/slack.ts';
+import { buildPrompt, pollSlack } from '../src/sources/slack.ts';
 import type { AgentRequest, Config, Deps, EventKind, RunAgent, Store } from '../src/types.ts';
 
 let dir: string;
@@ -23,7 +23,7 @@ after(() => {
 function makeConfig(): Config {
   return {
     gitlab: { host: 'gitlab.example.com', token: 'x' },
-    slack: { botToken: 'x', appToken: 'x', userToken: 'x', ownerUserId: 'U0OWNER' },
+    slack: { botToken: 'x', appToken: 'x', userToken: 'x', ownerUserId: 'U0OWNER', groupIds: [] },
     policy: {
       mr_push_fix: 'ask',
       mr_approve: 'ask',
@@ -327,6 +327,17 @@ test('pollSlack starts one hour back on first run and asks for a read-only Slack
   assert.ok(req.prompt.startsWith(SLACK_READ_PREAMBLE));
   assert.ok(req.prompt.startsWith('Before anything else, call the ToolSearch tool with the query "slack search".'));
   assert.ok((req.schema as { required: string[] }).required.includes('toolError'));
+});
+
+test('the Slack poll prompt searches for the owner and every configured group', () => {
+  const owner = buildPrompt('U0OWNER', [], '1700000000.000100');
+  assert.match(owner, /- "<@U0OWNER> after:\d{4}-\d{2}-\d{2}"/);
+  assert.doesNotMatch(owner, /user groups/);
+
+  const withGroups = buildPrompt('U0OWNER', ['S0UI', 'S0WEB'], '1700000000.000100');
+  for (const id of ['U0OWNER', 'S0UI', 'S0WEB']) assert.match(withGroups, new RegExp(`- "<@${id}> after:`));
+  assert.match(withGroups, /user groups <@S0UI>, <@S0WEB>/);
+  assert.match(withGroups, /Return a message only once/);
 });
 
 test('pollSlack fails when the agent reports that the Slack tools did not load', async () => {

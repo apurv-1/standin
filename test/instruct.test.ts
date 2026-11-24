@@ -41,7 +41,7 @@ after(() => {
 function makeConfig(over: Partial<Config> = {}): Config {
   return {
     gitlab: { host: 'gitlab.example', token: 't' },
-    slack: { botToken: 'b', appToken: 'a', userToken: 'u', ownerUserId: 'U1' },
+    slack: { botToken: 'b', appToken: 'a', userToken: 'u', ownerUserId: 'U1', groupIds: [] },
     policy: { mr_push_fix: 'auto', mr_approve: 'auto', mr_review_comments: 'auto', gitlab_note: 'auto', slack_reply: 'auto', mr_open: 'auto' },
     poll: { gitlabSeconds: 60, slackSeconds: 60 },
     limits: { agentRunsPerDay: 100, fixAttemptsPerMr: 3, runBudgetUsd: 1 },

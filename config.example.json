@@ -30,6 +30,5 @@
     "signingKey": "~/.ssh/id_ed25519.pub"
   },
   "projects": [],
-  "stateDir": "~/.local/state/standin",
   "workDir": "~/code"
 }

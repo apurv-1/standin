@@ -120,7 +120,7 @@ export function openStore(dbPath: string): Store {
 
   const insertEvent = db.prepare(
     `INSERT OR IGNORE INTO events (dedupe_key, kind, payload, status, created_at)
-     VALUES (?, ?, ?, 'new', ?) RETURNING *`,
+     VALUES (?, ?, ?, ?, ?) RETURNING *`,
   );
   // One statement, so two claimers can never take the same event.
   const claimEvent = db.prepare(
@@ -170,9 +170,9 @@ export function openStore(dbPath: string): Store {
   );
 
   return {
-    insertEvent<K extends EventKind>(kind: K, dedupeKey: string, payload: EventPayloads[K]) {
+    insertEvent<K extends EventKind>(kind: K, dedupeKey: string, payload: EventPayloads[K], status: 'new' | 'skipped' = 'new') {
       // INSERT OR IGNORE returns no row when the dedupe key already exists.
-      const row = insertEvent.get(dedupeKey, kind, JSON.stringify(payload), now());
+      const row = insertEvent.get(dedupeKey, kind, JSON.stringify(payload), status, now());
       return row ? toEvent(row) : null;
     },
     hasEvent(dedupeKey) {

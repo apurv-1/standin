@@ -14,7 +14,7 @@ afterEach(() => {
 function makeConfig(projects: string[] = []): Config {
   return {
     gitlab: { host: 'gitlab.example.com', token: TOKEN },
-    slack: { botToken: '', appToken: '', userToken: '', ownerUserId: 'U1' },
+    slack: { botToken: '', appToken: '', userToken: '', ownerUserId: 'U1', groupIds: [] },
     policy: { mr_push_fix: 'ask', mr_approve: 'ask', mr_review_comments: 'ask', gitlab_note: 'ask', slack_reply: 'ask', mr_open: 'ask' },
     poll: { gitlabSeconds: 60, slackSeconds: 60 },
     limits: { agentRunsPerDay: 10, fixAttemptsPerMr: 2, runBudgetUsd: 1 },
@@ -478,23 +478,25 @@ interface Inserted {
   kind: EventKind;
   dedupeKey: string;
   payload: unknown;
+  status: string;
 }
 
-function fakeStore(): { store: Store; inserted: Inserted[] } {
+function fakeStore(options: { firstPoll?: boolean } = {}): { store: Store; inserted: Inserted[] } {
   const inserted: Inserted[] = [];
   const seen = new Set<string>();
-  const cursors = new Map<string, string>();
+  // Most tests start after the first poll, so the baseline is already taken.
+  const cursors = new Map<string, string>(options.firstPoll ? [] : [['gitlab_baseline', '2026-01-01T00:00:00.000Z']]);
   const store = {
     getCursor: (key: string) => cursors.get(key) ?? null,
     setCursor: (key: string, value: string) => {
       cursors.set(key, value);
     },
     hasEvent: (dedupeKey: string) => seen.has(dedupeKey),
-    insertEvent(kind: EventKind, dedupeKey: string, payload: unknown) {
+    insertEvent(kind: EventKind, dedupeKey: string, payload: unknown, status = 'new') {
       if (seen.has(dedupeKey)) return null;
       seen.add(dedupeKey);
-      inserted.push({ kind, dedupeKey, payload });
-      return { id: inserted.length, dedupeKey, kind, payload, status: 'new', attempts: 0, error: null, createdAt: '' };
+      inserted.push({ kind, dedupeKey, payload, status });
+      return { id: inserted.length, dedupeKey, kind, payload, status, attempts: 0, error: null, createdAt: '' };
     },
   } as unknown as Store;
   return { store, inserted };
@@ -585,6 +587,58 @@ test('pollGitlab emits every event kind with the documented dedupe keys, once', 
   // The second poll saw the same failed pipeline and did not download its job traces again.
   assert.deepEqual(jobDownloads, [55]);
   assert.deepEqual(logs, []);
+});
+
+test('the first pollGitlab records existing items as skipped, and only later ones become work', async () => {
+  const mine: MrRef = { ...mrRef, iid: 20, author: 'owner' };
+  let todos = [todo(8, 'bob')];
+  const jobDownloads: number[] = [];
+  const gitlab = fakeGitlab({
+    listReviewMrs: async () => [mrRef],
+    listMyMrs: async () => [mine],
+    listUnresolvedThreads: async () => [thread('old', [[31, 'bob']])],
+    failedPipeline: async () => ({ id: 55, webUrl: 'https://p/55' }),
+    failedJobs: async (_mr, pipelineId) => {
+      jobDownloads.push(pipelineId);
+      return [];
+    },
+    listMentionTodos: async () => todos,
+  });
+  const { store, inserted } = fakeStore({ firstPoll: true });
+  const { deps, logs } = makeDeps(gitlab, store);
+
+  assert.equal(await pollGitlab(deps), 0);
+  assert.deepEqual(
+    inserted.map((event) => [event.dedupeKey, event.status]),
+    [
+      ['review:group/sub/repo!12@abc123', 'skipped'],
+      ['feedback:group/sub/repo!20:31', 'skipped'],
+      ['pipeline:group/sub/repo!20:55', 'skipped'],
+      ['todo:8', 'skipped'],
+    ],
+  );
+  // Skipped pipelines need no job traces.
+  assert.deepEqual(jobDownloads, []);
+  assert.equal(logs.length, 1);
+
+  todos = [todo(8, 'bob'), todo(9, 'carol')];
+  assert.equal(await pollGitlab(deps), 1);
+  assert.deepEqual(inserted.at(-1), { kind: 'gitlab_mention', dedupeKey: 'todo:9', payload: { todo: todo(9, 'carol') }, status: 'new' });
+});
+
+test('a first pollGitlab with a failed step takes the baseline again next time', async () => {
+  let fail = true;
+  const gitlab = fakeGitlab({
+    listReviewMrs: async () => {
+      if (fail) throw new Error('down');
+      return [mrRef];
+    },
+  });
+  const { store, inserted } = fakeStore({ firstPoll: true });
+  assert.equal(await pollGitlab(makeDeps(gitlab, store).deps), 0);
+  fail = false;
+  assert.equal(await pollGitlab(makeDeps(gitlab, store).deps), 0);
+  assert.deepEqual(inserted.map((event) => event.status), ['skipped']);
 });
 
 test('pollGitlab emits no feedback when the owner wrote the last note everywhere', async () => {
