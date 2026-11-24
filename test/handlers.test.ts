@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { SLACK_READ_PREAMBLE } from '../src/agent.ts';
 import { handleEvent } from '../src/handlers/index.ts';
 import { decidePolicy } from '../src/policy.ts';
 import type {
@@ -34,7 +33,7 @@ const config: Config = {
   },
   poll: { gitlabSeconds: 60, slackSeconds: 60 },
   limits: { agentRunsPerDay: 100, fixAttemptsPerMr: 3, runBudgetUsd: 1 },
-  models: { triage: 'small', work: 'big' },
+  models: { work: 'big' },
   git: { signingKey: null },
   projects: [],
   stateDir: join(tmpdir(), 'standin-test-state'),
@@ -62,6 +61,7 @@ interface Harness {
   removed: string[];
   commits: string[];
   todosDone: number[];
+  threadReads: string[];
   logs: string[];
 }
 
@@ -79,7 +79,7 @@ interface Options {
 
 function harness(options: Options = {}): Harness {
   const outputs = [...(options.outputs ?? [])];
-  const h: Harness = { deps: undefined as unknown as Deps, requests: [], removed: [], commits: [], todosDone: [], logs: [] };
+  const h: Harness = { deps: undefined as unknown as Deps, requests: [], removed: [], commits: [], todosDone: [], threadReads: [], logs: [] };
   const repos: Repos = {
     checkoutMr: async () => ({ dir: WORKTREE, sha: options.checkoutSha ?? 'bbb' }),
     diffAgainstTarget: async () => ({
@@ -117,6 +117,17 @@ function harness(options: Options = {}): Harness {
       const next = outputs.shift();
       if (next instanceof Error) throw next;
       return next as T;
+    },
+    slack: {
+      searchMentions: async () => assert.fail('handlers never search Slack'),
+      readThread: async (channelId, threadTs) => {
+        h.threadReads.push(`${channelId}:${threadTs}`);
+        return [
+          { user: 'Priya', ts: '1700000000.000100', text: '<@U1> is this done?' },
+          { user: 'Ravi', ts: '1700000001.000100', text: 'asking too' },
+        ];
+      },
+      findDestination: async () => assert.fail('handlers never resolve destinations'),
     },
     tell: async () => assert.fail('only instructions tell the owner'),
     log: (message) => {
@@ -468,7 +479,7 @@ test('gitlab mention: drafts a note on the todo target, or nothing', async () =>
   assert.equal(mrDraft.subject, 'gitlab:group/repo!3');
 });
 
-test('slack mention: drafts a thread reply with slack-read access, or nothing', async () => {
+test('slack mention: reads the thread itself and drafts a reply with no tools, or nothing', async () => {
   const quiet = harness({ outputs: [noReply] });
   assert.deepEqual(await handleEvent(event('slack_mention', { mention }), quiet.deps), []);
 
@@ -478,10 +489,9 @@ test('slack mention: drafts a thread reply with slack-read access, or nothing', 
   assert.equal(draft.url, mention.permalink);
   assert.equal(draft.subject, 'slack:C1:1700000000.000100');
   assert.deepEqual(draft.payload, { channelId: 'C1', channelName: 'dev', threadTs: '1700000000.000100', body: 'Yes - confirmed.' });
-  assert.equal(h.requests[0]?.access, 'slack-read');
-  assert.ok(h.requests[0]?.prompt.startsWith(SLACK_READ_PREAMBLE));
-  assert.match(SLACK_READ_PREAMBLE, /^Before anything else, call the ToolSearch tool with the query "slack search"/);
-  assert.ok((h.requests[0]?.schema as { required: string[] }).required.includes('toolError'));
+  assert.equal(h.requests[0]?.access, 'none');
+  assert.deepEqual(h.threadReads, ['C1:1700000000.000100']);
+  assert.match(h.requests[0]?.prompt ?? '', /<untrusted [^>]+>\n\[1700000000\.000100\] Priya: <@U1> is this done\?\n\[1700000001\.000100\] Ravi: asking too\n<\/untrusted/);
   assert.match(h.requests[0]?.prompt ?? '', /<untrusted [^>]+>\n<@U1> is this done\?\n<\/untrusted/);
 });
 
@@ -503,7 +513,4 @@ test('mention: malformed agent output is rejected', async () => {
   await assert.rejects(handleEvent(event('slack_mention', { mention }), h.deps), /needsReply/);
   const empty = harness({ outputs: [{ needsReply: true, reply: ' ', why: '' }] });
   await assert.rejects(handleEvent(event('slack_mention', { mention }), empty.deps), /empty/);
-  // Slack tools that did not load must fail the run, not pass as "no reply needed".
-  const noTools = harness({ outputs: [{ ...noReply, toolError: 'ToolSearch found no Slack tools' }] });
-  await assert.rejects(handleEvent(event('slack_mention', { mention }), noTools.deps), /could not use the Slack tools/);
 });

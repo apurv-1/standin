@@ -48,8 +48,6 @@ export interface Config {
     runBudgetUsd: number;
   };
   models: {
-    /** Cheap model for Slack polling. */
-    triage: string;
     /** Model for reviews, fixes, and reply drafts. */
     work: string;
   };
@@ -189,6 +187,29 @@ export type EventKind =
   | 'gitlab_mention'
   | 'slack_mention'
   | 'owner_instruction';
+
+/** One message of a Slack thread, as the mention drafter reads it. */
+export interface SlackThreadMessage {
+  /** Display name of the sender. */
+  user: string;
+  ts: string;
+  text: string;
+}
+
+/** Where an instruction's Slack message goes, or why no single place was found. */
+export type SlackDestination =
+  | { found: true; channelId: string; channelName: string }
+  | { found: false; note: string };
+
+/** Reads Slack with the owner's user token. Plain API calls, so no model can make up a result. */
+export interface SlackReader {
+  /** Messages after `afterTs` that mention any of `ids`, oldest first. The owner's own messages are left out. */
+  searchMentions(ids: string[], afterTs: string): Promise<SlackMention[]>;
+  /** The thread's messages, oldest first, at most the last 50. */
+  readThread(channelId: string, threadTs: string): Promise<SlackThreadMessage[]>;
+  /** Resolves a channel or person as the owner named it. Never guesses between several matches. */
+  findDestination(target: string): Promise<SlackDestination>;
+}
 
 export interface SlackMention {
   channelId: string;
@@ -422,13 +443,9 @@ export interface AgentRequest {
    *   "none"        no tools at all
    *   "read"        Read, Grep, Glob inside cwd. No shell, no network, no MCP.
    *   "edit"        "read" plus Edit and Write inside cwd. No shell, no network, no MCP.
-   *   "slack-read"  ToolSearch plus the read-only tools of the account-level Slack connector
-   *                 (mcp__claude_ai_Slack__*): message search, thread and channel reads, and channel and
-   *                 user search. No file or shell tools, and no user or project settings.
-   *                 The connector's tools are deferred, so the prompt must begin by telling the model to
-   *                 call ToolSearch with the query "slack search" (see SLACK_READ_PREAMBLE in agent.ts).
+   * Slack is never read by a run. standin reads it itself and puts what is needed in the prompt.
    */
-  access: 'none' | 'read' | 'edit' | 'slack-read';
+  access: 'none' | 'read' | 'edit';
   timeoutMs?: number;
 }
 
@@ -522,6 +539,7 @@ export interface Deps {
   gitlab: Gitlab;
   repos: Repos;
   runAgent: RunAgent;
+  slack: SlackReader;
   /** Plain DM to the owner, for an answer that is not a proposal. The text is escaped before it is posted. */
   tell: (text: string) => Promise<void>;
   log: (message: string, extra?: Record<string, unknown>) => void;

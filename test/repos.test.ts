@@ -46,7 +46,7 @@ function makeConfig(): Config {
     },
     poll: { gitlabSeconds: 60, slackSeconds: 60 },
     limits: { agentRunsPerDay: 10, fixAttemptsPerMr: 2, runBudgetUsd: 1 },
-    models: { triage: 't', work: 'w' },
+    models: { work: 'w' },
     git: { signingKey: null },
     projects: [],
     stateDir,

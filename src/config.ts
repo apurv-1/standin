@@ -30,7 +30,7 @@ const SECTIONS = {
   policy: Object.keys(DEFAULT_POLICY),
   poll: ['gitlabSeconds', 'slackSeconds'],
   limits: ['agentRunsPerDay', 'fixAttemptsPerMr', 'runBudgetUsd'],
-  models: ['triage', 'work'],
+  models: ['work'],
   git: ['signingKey'],
 } as const;
 
@@ -222,7 +222,8 @@ export function loadConfig(options: LoadConfigOptions = {}): Config {
 
   const poll = {
     gitlabSeconds: read(pollRaw, 'gitlabSeconds', 'poll.gitlabSeconds', 60, wholeNumber(1), 'a whole number of at least 1'),
-    slackSeconds: read(pollRaw, 'slackSeconds', 'poll.slackSeconds', 300, wholeNumber(1), 'a whole number of at least 1'),
+    // Each poll is one Slack search per user or group id, and Slack allows about 20 searches a minute.
+    slackSeconds: read(pollRaw, 'slackSeconds', 'poll.slackSeconds', 60, wholeNumber(10), 'a whole number of at least 10'),
   };
 
   const limits = {
@@ -231,16 +232,7 @@ export function loadConfig(options: LoadConfigOptions = {}): Config {
     runBudgetUsd: read(limitsRaw, 'runBudgetUsd', 'limits.runBudgetUsd', 5, positiveNumber, 'a number above 0'),
   };
 
-  // Every Slack poll is one agent run, so polling alone must not use up the daily cap.
-  const slackPollsPerDay = Math.ceil(86400 / poll.slackSeconds);
-  if (slackPollsPerDay >= limits.agentRunsPerDay) {
-    problems.push(
-      `limits.agentRunsPerDay (${limits.agentRunsPerDay}) must be above the ${slackPollsPerDay} Slack polls per day that poll.slackSeconds (${poll.slackSeconds}) causes, because every Slack poll is one agent run`,
-    );
-  }
-
   const models = {
-    triage: read(modelsRaw, 'triage', 'models.triage', 'haiku', nonEmptyString, 'a non-empty string'),
     work: read(modelsRaw, 'work', 'models.work', 'opus', nonEmptyString, 'a non-empty string'),
   };
 

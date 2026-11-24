@@ -67,9 +67,9 @@ test('applies every default when only ownerUserId is set', (t) => {
     gitlab: { host: 'gitlab.com', token: 'glpat-file' },
     slack: { botToken: 'xoxb-file', appToken: 'xapp-file', userToken: 'xoxp-file', ownerUserId: 'U012ABC', groupIds: [] },
     policy: { mr_push_fix: 'auto', mr_approve: 'auto', mr_review_comments: 'ask', gitlab_note: 'ask', slack_reply: 'ask', mr_open: 'ask' },
-    poll: { gitlabSeconds: 60, slackSeconds: 300 },
+    poll: { gitlabSeconds: 60, slackSeconds: 60 },
     limits: { agentRunsPerDay: 500, fixAttemptsPerMr: 3, runBudgetUsd: 5 },
-    models: { triage: 'haiku', work: 'opus' },
+    models: { work: 'opus' },
     git: { signingKey: null },
     projects: [],
     stateDir: join(fileURLToPath(new URL('..', import.meta.url)), '.state'),
@@ -104,7 +104,7 @@ test('config.json values override defaults, one key at a time', (t) => {
   });
   assert.deepEqual(config.poll, { gitlabSeconds: 60, slackSeconds: 600 });
   assert.equal(config.limits.runBudgetUsd, 0.5);
-  assert.deepEqual(config.models, { triage: 'haiku', work: 'sonnet' });
+  assert.deepEqual(config.models, { work: 'sonnet' });
   assert.deepEqual(config.projects, ['mygroup/']);
   assert.equal(config.stateDir, '/var/lib/standin');
 });
@@ -324,16 +324,9 @@ test('log redacts anything that looks like a token', (t) => {
   assert.match(lines[0] ?? '', /auth failed for \[redacted\] \{"header":"Bearer \[redacted\]","app":"\[redacted\]"\}/);
 });
 
-test('rejects a config where Slack polling alone uses up the daily run cap', (t) => {
-  const tooFast = setup(t, { slack: { ownerUserId: 'U012ABC' }, poll: { slackSeconds: 60 } }, ENV_FILE);
-  assert.match(
-    loadError(() => loadConfig({ env: tooFast.env, glabToken: noGlab })),
-    /limits\.agentRunsPerDay \(500\) must be above the 1440 Slack polls per day that poll\.slackSeconds \(60\) causes/,
-  );
-  const raised = setup(
-    t,
-    { slack: { ownerUserId: 'U012ABC' }, poll: { slackSeconds: 60 }, limits: { agentRunsPerDay: 2000 } },
-    ENV_FILE,
-  );
-  assert.equal(loadConfig({ env: raised.env, glabToken: noGlab }).limits.agentRunsPerDay, 2000);
+test('poll.slackSeconds stays under the Slack search rate limit', (t) => {
+  const tooFast = setup(t, { slack: { ownerUserId: 'U012ABC' }, poll: { slackSeconds: 5 } }, ENV_FILE);
+  assert.match(loadError(() => loadConfig({ env: tooFast.env, glabToken: noGlab })), /poll\.slackSeconds must be a whole number of at least 10/);
+  const ok = setup(t, { slack: { ownerUserId: 'U012ABC' }, poll: { slackSeconds: 10 } }, ENV_FILE);
+  assert.equal(loadConfig({ env: ok.env, glabToken: noGlab }).poll.slackSeconds, 10);
 });

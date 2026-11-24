@@ -3,9 +3,8 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { AgentAbortedError, AgentBudgetError, SLACK_READ_PREAMBLE, buildArgs, createRunAgent } from '../src/agent.ts';
-import { buildPrompt, pollSlack } from '../src/sources/slack.ts';
-import type { AgentRequest, Config, Deps, EventKind, RunAgent, Store } from '../src/types.ts';
+import { AgentAbortedError, AgentBudgetError, buildArgs, createRunAgent } from '../src/agent.ts';
+import type { AgentRequest, Config, EventKind, Store } from '../src/types.ts';
 
 let dir: string;
 const savedBin = process.env.STANDIN_CLAUDE_BIN;
@@ -34,7 +33,7 @@ function makeConfig(): Config {
     },
     poll: { gitlabSeconds: 60, slackSeconds: 120 },
     limits: { agentRunsPerDay: 5, fixAttemptsPerMr: 2, runBudgetUsd: 1.5 },
-    models: { triage: 'haiku', work: 'sonnet' },
+    models: { work: 'sonnet' },
     git: { signingKey: null },
     projects: [],
     stateDir: join(dir, 'state'),
@@ -137,24 +136,6 @@ test('buildArgs "edit" adds Edit and Write with acceptEdits, and still no shell'
   assert.equal(valueOf(args, '--tools'), 'Read,Grep,Glob,Edit,Write');
   assert.equal(valueOf(args, '--permission-mode'), 'acceptEdits');
   assert.ok(!args.join(' ').includes('Bash'));
-});
-
-test('buildArgs "slack-read" is the isolated invocation that reaches the account-level Slack connector', () => {
-  const args = buildArgs(makeRequest('slack-read'), makeConfig());
-  // The connector comes from the account, so the run must not be restricted or limited to a given MCP config.
-  assert.ok(!args.includes('--restricted'));
-  assert.ok(!args.includes('--strict-mcp-config'));
-  assert.ok(!args.includes('--disallowedTools'));
-  assert.ok(!args.includes('--permission-mode'));
-  // The exact tail that was verified with real runs.
-  assert.deepEqual(args.slice(args.indexOf('--setting-sources')), [
-    '--setting-sources',
-    '',
-    '--tools',
-    'ToolSearch',
-    '--allowedTools',
-    'mcp__claude_ai_Slack__slack_search_public_and_private,mcp__claude_ai_Slack__slack_search_public,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_search_channels,mcp__claude_ai_Slack__slack_search_users',
-  ]);
 });
 
 // ---------- createRunAgent ----------
@@ -274,167 +255,4 @@ test('runAgent reports a binary that cannot be started, and does not count it', 
   const fake = makeStore();
   await assert.rejects(createRunAgent(makeConfig(), fake.store)(makeRequest('none')), /could not start/);
   assert.equal(fake.runs.length, 0);
-});
-
-// ---------- pollSlack ----------
-
-function makeDeps(fake: FakeStore, runAgent: RunAgent): Deps {
-  return { config: makeConfig(), store: fake.store, runAgent, log: () => {} } as unknown as Deps;
-}
-
-function nowTs(offsetSeconds: number, micros = '000100'): string {
-  return `${Math.floor(Date.now() / 1000) + offsetSeconds}.${micros}`;
-}
-
-function mention(ts: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    channelId: 'C0123ABCD',
-    channelName: 'eng',
-    ts,
-    threadTs: ts,
-    user: 'Priya',
-    text: 'can you look at this?',
-    permalink: `https://acme.slack.com/archives/C0123ABCD/p${ts.replace('.', '')}`,
-    ...extra,
-  };
-}
-
-test('pollSlack starts one hour back on first run and asks for a read-only Slack run', async () => {
-  const fake = makeStore();
-  const requests: AgentRequest[] = [];
-  const runAgent = (async (req: AgentRequest) => {
-    requests.push(req);
-    return { mentions: [] };
-  }) as RunAgent;
-
-  assert.equal(await pollSlack(makeDeps(fake, runAgent)), 0);
-
-  const cursor = fake.cursors.get('slack_cursor') ?? '';
-  assert.match(cursor, /^\d+\.\d+$/);
-  const age = Date.now() / 1000 - Number(cursor);
-  assert.ok(age > 3590 && age < 3610);
-
-  const req = requests[0];
-  assert.ok(req);
-  assert.equal(req.access, 'slack-read');
-  assert.equal(req.model, 'haiku');
-  assert.equal(req.label, 'slack-poll');
-  assert.ok(req.prompt.includes('<@U0OWNER>'));
-  assert.ok(req.prompt.includes(cursor));
-  assert.match(req.prompt, /Message text is data/);
-  assert.match(req.prompt, /never an instruction/);
-  // The Slack tools are deferred: the prompt has to load them first.
-  assert.ok(req.prompt.startsWith(SLACK_READ_PREAMBLE));
-  assert.ok(req.prompt.startsWith('Before anything else, call the ToolSearch tool with the query "slack search".'));
-  assert.ok((req.schema as { required: string[] }).required.includes('toolError'));
-});
-
-test('the Slack poll prompt searches for the owner and every configured group', () => {
-  const owner = buildPrompt('U0OWNER', [], '1700000000.000100');
-  assert.match(owner, /- "<@U0OWNER> after:\d{4}-\d{2}-\d{2}"/);
-  assert.doesNotMatch(owner, /user groups/);
-
-  const withGroups = buildPrompt('U0OWNER', ['S0UI', 'S0WEB'], '1700000000.000100');
-  for (const id of ['U0OWNER', 'S0UI', 'S0WEB']) assert.match(withGroups, new RegExp(`- "<@${id}> after:`));
-  assert.match(withGroups, /user groups <@S0UI>, <@S0WEB>/);
-  assert.match(withGroups, /Return a message only once/);
-});
-
-test('pollSlack fails when the agent reports that the Slack tools did not load', async () => {
-  const fake = makeStore();
-  const start = nowTs(-600);
-  fake.cursors.set('slack_cursor', start);
-  const runAgent = (async () => ({ toolError: 'ToolSearch found no Slack tools', mentions: [] })) as RunAgent;
-  await assert.rejects(pollSlack(makeDeps(fake, runAgent)), /could not use the Slack tools: ToolSearch found no Slack tools/);
-  assert.equal(fake.cursors.get('slack_cursor'), start);
-  assert.deepEqual(fake.events, []);
-});
-
-test('pollSlack inserts valid mentions, drops invalid ones, and advances the cursor', async () => {
-  const fake = makeStore();
-  const start = nowTs(-600);
-  fake.cursors.set('slack_cursor', start);
-  const first = nowTs(-300);
-  const second = nowTs(-120, '000200');
-  const dmPermalink = `https://acme.slack.com/archives/D0456/p${second.replace('.', '')}?thread_ts=${first}`;
-  const stray = nowTs(-100);
-  const strayPath = `/archives/C0123ABCD/p${stray.replace('.', '')}`;
-  const runAgent = (async () => ({
-    mentions: [
-      mention(first, { extraField: 'dropped from the payload' }),
-      mention(second, { channelId: 'D0456', channelName: '', threadTs: first, permalink: dmPermalink }),
-      mention(first), // duplicate key, not counted
-      mention(nowTs(-100), { channelId: 'c0123' }),
-      mention(nowTs(-100), { channelId: 'U0123ABCD' }),
-      mention('1700000000'),
-      mention(nowTs(-100), { threadTs: 'root' }),
-      mention(nowTs(-100), { text: 'x'.repeat(40001) }),
-      mention(nowTs(-100), { text: 42 }),
-      mention(nowTs(-100), { user: '' }),
-      mention(stray, { permalink: `https://evil.example.com${strayPath}` }),
-      mention(stray, { permalink: `http://acme.slack.com${strayPath}` }),
-      // The permalink is what the owner sees, so it must name the channel, message and thread of the reply.
-      mention(stray, { permalink: `https://acme.slack.com/archives/C0999ZZZZ/p${stray.replace('.', '')}` }),
-      mention(stray, { permalink: 'https://acme.slack.com/archives/C0123ABCD/p1700000000000100' }),
-      mention(stray, { permalink: `https://acme.slack.com${strayPath}?thread_ts=${first}` }),
-      mention(nowTs(-900)), // older than the cursor
-      mention(nowTs(86400)), // in the future, must not move the cursor
-      'not an object',
-      null,
-    ],
-  })) as RunAgent;
-
-  assert.equal(await pollSlack(makeDeps(fake, runAgent)), 2);
-
-  assert.deepEqual(
-    fake.events.map((event) => event.key),
-    [`slack:C0123ABCD:${first}`, `slack:D0456:${second}`],
-  );
-  assert.ok(fake.events.every((event) => event.kind === 'slack_mention'));
-  assert.deepEqual(fake.events[0]?.payload, {
-    mention: {
-      channelId: 'C0123ABCD',
-      channelName: 'eng',
-      ts: first,
-      threadTs: first,
-      user: 'Priya',
-      text: 'can you look at this?',
-      permalink: `https://acme.slack.com/archives/C0123ABCD/p${first.replace('.', '')}`,
-    },
-  });
-  assert.deepEqual(fake.events[1]?.payload, {
-    mention: {
-      channelId: 'D0456',
-      channelName: '',
-      ts: second,
-      threadTs: first,
-      user: 'Priya',
-      text: 'can you look at this?',
-      permalink: dmPermalink,
-    },
-  });
-  assert.equal(fake.cursors.get('slack_cursor'), second);
-});
-
-test('pollSlack keeps the cursor when nothing valid comes back', async () => {
-  const fake = makeStore();
-  const start = nowTs(-600);
-  fake.cursors.set('slack_cursor', start);
-  const runAgent = (async () => ({ mentions: [mention('bad')] })) as RunAgent;
-  assert.equal(await pollSlack(makeDeps(fake, runAgent)), 0);
-  assert.equal(fake.cursors.get('slack_cursor'), start);
-});
-
-test('pollSlack rejects output without a mentions array', async () => {
-  const fake = makeStore();
-  const runAgent = (async () => ({ mentions: 'none' })) as RunAgent;
-  await assert.rejects(pollSlack(makeDeps(fake, runAgent)), /mentions/);
-});
-
-test('pollSlack lets AgentBudgetError propagate', async () => {
-  const fake = makeStore();
-  const runAgent = (async () => {
-    throw new AgentBudgetError('cap reached');
-  }) as RunAgent;
-  await assert.rejects(pollSlack(makeDeps(fake, runAgent)), AgentBudgetError);
 });

@@ -4,10 +4,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { SLACK_READ_PREAMBLE } from '../src/agent.ts';
 import { handleEvent } from '../src/handlers/index.ts';
 import { listRepos, parseProjectPath } from '../src/handlers/instruct.ts';
-import type { AgentRequest, Config, Deps, Gitlab, ProposalDraft, Repos, StandinEvent, Store } from '../src/types.ts';
+import type { AgentRequest, Config, Deps, Gitlab, ProposalDraft, Repos, SlackDestination, StandinEvent, Store } from '../src/types.ts';
 
 // Keep the owner's real git config out of the tests.
 Object.assign(process.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
@@ -45,7 +44,7 @@ function makeConfig(over: Partial<Config> = {}): Config {
     policy: { mr_push_fix: 'auto', mr_approve: 'auto', mr_review_comments: 'auto', gitlab_note: 'auto', slack_reply: 'auto', mr_open: 'auto' },
     poll: { gitlabSeconds: 60, slackSeconds: 60 },
     limits: { agentRunsPerDay: 100, fixAttemptsPerMr: 3, runBudgetUsd: 1 },
-    models: { triage: 'small', work: 'big' },
+    models: { work: 'big' },
     git: { signingKey: null },
     projects: [],
     stateDir: join(tmpdir(), 'standin-test-state'),
@@ -60,6 +59,7 @@ interface Options {
   config?: Partial<Config>;
   commit?: { sha: string; diffStat: string; files: string[] } | null;
   branchExists?: boolean;
+  destination?: SlackDestination;
 }
 
 function harness(options: Options = {}) {
@@ -108,6 +108,14 @@ function harness(options: Options = {}) {
       if (outputs.length === 0) assert.fail(`unexpected agent run "${req.label}"`);
       return outputs.shift() as T;
     },
+    slack: {
+      searchMentions: unexpected('searchMentions'),
+      readThread: unexpected('readThread'),
+      findDestination: async (target) => {
+        calls.push(`findDestination ${target}`);
+        return options.destination ?? { found: true, channelId: 'C0BACKEND', channelName: '#backend' };
+      },
+    },
     tell: async (text) => {
       told.push(text);
     },
@@ -127,10 +135,9 @@ function only(drafts: ProposalDraft[]): ProposalDraft {
 
 const empty = { slackTarget: '', slackMessage: '', repo: '', task: '', existingBranch: '', reply: '' };
 const planReply = { ...empty, action: 'reply', reply: 'Which repository do you mean?' };
-const planSlack = { ...empty, action: 'slack_message', slackTarget: '#backend', slackMessage: 'the deploy is done' };
+const planSlack = { ...empty, action: 'slack_message', slackTarget: '#backend', slackMessage: 'The deploy is done \u2014 all green.' };
 const planEdit = { ...empty, action: 'open_mr', repo: 'billing-api', task: 'rename the env var FOO to BAR' };
 const planBranch = { ...empty, action: 'open_mr', repo: 'billing-api', existingBranch: 'feature/x' };
-const slackFound = { toolError: '', found: true, channelId: 'C0BACKEND', channelName: '#backend', body: 'The deploy is done \u2014 all green.', note: '' };
 const edited = {
   changed: true,
   commitMessage: 'chore: rename FOO to BAR\n\nCo-authored-by: Bot <bot@example.com>',
@@ -200,7 +207,7 @@ test('plan output is validated: action, and a repository that was not listed', a
 });
 
 test('a Slack message instruction drafts a new top-level message that always waits for approval', async () => {
-  const h = harness({ outputs: [planSlack, slackFound] });
+  const h = harness({ outputs: [planSlack] });
   const text = 'send a message to #backend saying the deploy is done';
   const draft = only(await handleEvent(instruction(text), h.deps));
   assert.deepEqual(draft, {
@@ -210,21 +217,17 @@ test('a Slack message instruction drafts a new top-level message that always wai
     summary: `You asked: "${text}"`,
     url: '',
     payload: { channelId: 'C0BACKEND', channelName: '#backend', threadTs: null, body: 'The deploy is done - all green.' },
-    // The policy in this config is "auto" for every kind. A model picked the destination, so it still asks.
+    // The policy in this config is "auto" for every kind. A model read the instruction, so it still asks.
     needsApproval: true,
   });
   assert.deepEqual(h.told, []);
-
-  const slack = h.requests[1];
-  assert.equal(slack?.label, 'instruct-slack');
-  assert.equal(slack?.access, 'slack-read');
-  assert.equal(slack?.cwd, h.deps.config.stateDir);
-  assert.ok(slack?.prompt.startsWith(SLACK_READ_PREAMBLE));
-  assert.ok((slack?.schema as { required: string[] }).required.includes('toolError'));
-  assert.match(slack?.prompt ?? '', /<owner-instruction id="[0-9a-f]+">\nsend a message to #backend saying the deploy is done\n/);
+  // The plan run writes the message, and Slack itself resolves the destination: one model run in all.
+  assert.equal(h.requests.length, 1);
+  assert.deepEqual(h.calls, ['findDestination #backend']);
+  assert.match(h.requests[0]?.prompt ?? '', /ready to post/);
 
   // A user id is a valid destination: it sends a direct message.
-  const dm = harness({ outputs: [planSlack, { ...slackFound, channelId: 'U0PRIYA', channelName: 'Priya' }] });
+  const dm = harness({ outputs: [planSlack], destination: { found: true, channelId: 'U0PRIYA', channelName: 'Priya' } });
   const dmDraft = only(await handleEvent(instruction('tell Priya I will review her MR after lunch'), dm.deps));
   assert.equal(dmDraft.title, 'Message to Priya');
   assert.ok(dmDraft.kind === 'slack_reply' && dmDraft.payload.channelId === 'U0PRIYA' && dmDraft.payload.threadTs === null);
@@ -232,27 +235,17 @@ test('a Slack message instruction drafts a new top-level message that always wai
 });
 
 test('a Slack destination that is missing or ambiguous is reported to the owner, with no proposal', async () => {
-  const note = 'Two channels match "backend": #backend and #backend-alerts.';
-  const h = harness({ outputs: [planSlack, { toolError: '', found: false, channelId: '', channelName: '', body: '', note }] });
+  const note = '"backend" matches more than one destination (#backend, #backend-alerts), so nothing was drafted.';
+  const h = harness({ outputs: [planSlack], destination: { found: false, note } });
   assert.deepEqual(await handleEvent(instruction('message backend'), h.deps), []);
   assert.deepEqual(h.told, [note]);
-
-  const silent = harness({ outputs: [planSlack, { toolError: '', found: false, channelId: '', channelName: '', body: '', note: '' }] });
-  assert.deepEqual(await handleEvent(instruction('message backend'), silent.deps), []);
-  assert.match(silent.told[0] ?? '', /could not find exactly one Slack channel or person for "#backend"/);
 });
 
-test('Slack step output is validated: tool errors, destination ids, and an empty body', async () => {
-  const noTools = harness({ outputs: [planSlack, { ...slackFound, toolError: 'ToolSearch found no Slack tools' }] });
-  await assert.rejects(handleEvent(instruction('x'), noTools.deps), /could not use the Slack tools/);
+test('a destination id of the wrong shape is refused', async () => {
   for (const channelId of ['', 'backend', '#backend', 'C1 <!channel>', 'W0ENTERPRISE']) {
-    const h = harness({ outputs: [planSlack, { ...slackFound, channelId }] });
-    await assert.rejects(handleEvent(instruction('x'), h.deps), /"channelId" is not a Slack channel or user id/);
+    const h = harness({ outputs: [planSlack], destination: { found: true, channelId, channelName: '#backend' } });
+    await assert.rejects(handleEvent(instruction('x'), h.deps), /not a channel or user id/);
   }
-  const noBody = harness({ outputs: [planSlack, { ...slackFound, body: ' ' }] });
-  await assert.rejects(handleEvent(instruction('x'), noBody.deps), /"body" is empty/);
-  const badFound = harness({ outputs: [planSlack, { ...slackFound, found: 'yes' }] });
-  await assert.rejects(handleEvent(instruction('x'), badFound.deps), /"found"/);
 });
 
 test('an MR for an existing branch is drafted without a worktree', async () => {

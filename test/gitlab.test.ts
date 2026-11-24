@@ -18,7 +18,7 @@ function makeConfig(projects: string[] = []): Config {
     policy: { mr_push_fix: 'ask', mr_approve: 'ask', mr_review_comments: 'ask', gitlab_note: 'ask', slack_reply: 'ask', mr_open: 'ask' },
     poll: { gitlabSeconds: 60, slackSeconds: 60 },
     limits: { agentRunsPerDay: 10, fixAttemptsPerMr: 2, runBudgetUsd: 1 },
-    models: { triage: 't', work: 'w' },
+    models: { work: 'w' },
     git: { signingKey: null },
     projects,
     stateDir: '/nonexistent',

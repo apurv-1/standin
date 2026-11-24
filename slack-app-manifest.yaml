@@ -26,8 +26,19 @@ oauth_config:
       # Receive the owner's DM commands and instructions through the message.im event.
       - im:history
     user:
-      # Post approved replies and messages as the owner. This is the only thing the owner token is used for.
+      # Post approved replies and messages as the owner.
       - chat:write
+      # Find messages that mention the owner or one of the owner's user groups.
+      - search:read
+      # Read the thread around a mention, in public and private channels, DMs, and group DMs.
+      - channels:history
+      - groups:history
+      - im:history
+      - mpim:history
+      # Turn a channel or person named in a DM instruction into an id, and show names in drafts.
+      - channels:read
+      - groups:read
+      - users:read
 settings:
   event_subscriptions:
     bot_events:

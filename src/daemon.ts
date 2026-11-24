@@ -12,6 +12,7 @@ import { log } from './log.ts';
 import { decidePolicy } from './policy.ts';
 import { createRepos } from './repos.ts';
 import { pollGitlab } from './sources/gitlab.ts';
+import { createSlackReader, slackCall } from './slackApi.ts';
 import { pollSlack } from './sources/slack.ts';
 import { openStore } from './store.ts';
 import type {
@@ -394,6 +395,8 @@ export async function runDaemon(): Promise<void> {
     repos: createRepos(config),
     // Shutdown kills the in-flight claude child instead of waiting minutes for it.
     runAgent: createRunAgent(config, store, { signal: stopping.signal }),
+    // The owner's user token reads Slack: mention search, threads, and channel and people lookups.
+    slack: createSlackReader(slackCall(config.slack.userToken), config.slack.ownerUserId),
     // say() escapes mrkdwn itself, so model text in an answer cannot render as a mention or a link.
     tell: (text) => ready.promise.then((ctx) => ctx.notifier.say(text)),
     log,

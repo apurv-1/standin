@@ -28,7 +28,7 @@ Words wait for you, because a message sent as you cannot be unsent.
 ```
 GitLab poll (REST) ─┐
                     ├─> events ─> handler ─> proposal ─> policy ─┬─ auto ─> execute ─> DM "done"
-Slack poll (Claude) ─┘   (SQLite)  (headless Claude Code)        └─ ask ──> DM with buttons ─> execute
+Slack poll (REST)  ─┘   (SQLite)  (headless Claude Code)        └─ ask ──> DM with buttons ─> execute
 ```
 
 1. Two pollers turn things that need you into events.
@@ -49,7 +49,7 @@ For an instruction about a repository, it reads only the folder names under `wor
 ## Setup
 
 You need Node 24 or newer, the `claude` CLI logged in, `git` with SSH access to GitLab, and `glab` logged in (or a GitLab token).
-The Slack connector must be connected to your Claude account (the claude.ai connector, not the Slack plugin), because standin reads your mentions through it.
+standin reads Slack itself, with your user token, so it needs no Slack connector or plugin in Claude.
 
 ### 1. Create the Slack app
 
@@ -60,7 +60,9 @@ The Slack connector must be connected to your Claude account (the claude.ai conn
 4. Collect three tokens:
    - **Bot token** (`xoxb-`): OAuth & Permissions page.
    - **User token** (`xoxp-`): the same page.
-     standin uses it only to post replies you approved, as you.
+     standin posts replies you approved with it, as you.
+     It also reads Slack with it: it searches for your mentions, reads the thread around one, and looks up the channel or person a DM instruction names.
+     If you change the scopes in the manifest later, reinstall the app and copy the new user token, because Slack issues a new one.
    - **App token** (`xapp-`): Basic Information page, App-Level Tokens, with the `connections:write` scope.
 
 ### 2. Configure
@@ -182,11 +184,11 @@ While standin is paused, an instruction is queued and starts after `resume`.
 | `policy.slack_reply` | `ask` | Post Slack replies as you. A message from a DM instruction always asks. |
 | `policy.mr_open` | `ask` | Open a merge request. Only DM instructions produce one, and those always ask. |
 | `poll.gitlabSeconds` | `60` | GitLab poll interval. This poll costs no Claude usage. |
-| `poll.slackSeconds` | `300` | Slack poll interval. Each poll is one small Claude run. |
-| `limits.agentRunsPerDay` | `500` | Hard cap on Claude runs per 24 hours. standin pauses itself and tells you when it is reached. Slack polls count toward it (86400 / `poll.slackSeconds` per day), so it must be higher than that. |
+| `poll.slackSeconds` | `60` | Slack poll interval, at least 10. Each poll is one Slack search per ID: you and each group in `slack.groupIds`. It uses no Claude usage. |
+| `limits.agentRunsPerDay` | `500` | Hard cap on Claude runs per 24 hours. standin pauses itself and tells you when it is reached. |
 | `limits.fixAttemptsPerMr` | `3` | Fix pushes per MR before standin stops trying. |
 | `limits.runBudgetUsd` | `5` | Spend cap for a single run. |
-| `models.triage` / `models.work` | `haiku` / `opus` | Model for Slack polling, and for reviews, fixes, and drafts. |
+| `models.work` | `opus` | Model for reviews, fixes, and drafts. |
 | `git.signingKey` | `null` | Path to an SSH public key. When set, commits are signed with it. |
 | `projects` | `[]` | Project path prefixes standin may act on. Empty means all. |
 | `stateDir` | `.state` in the standin checkout | Directory for the database, managed clones, worktrees, and the log. git ignores it. Absolute, or starting with `~/`. |
@@ -211,8 +213,8 @@ Everything a run reads while carrying it out, in Slack or in a repository, is st
   A run that makes the code change for a DM instruction has the same limits, in a fresh checkout of the default branch.
   None of them has a shell, network access, or connectors.
   Runs that draft a GitLab reply, sort a DM instruction, or write a merge request text have no tools at all.
-  Slack runs can only call six read-only Slack tools, plus the built-in tool search that loads them.
-  Those tools search messages, read a thread or a channel, and look up channels and users.
+  No run reads Slack.
+  standin reads the thread itself and hands it to the run as untrusted text.
   No run loads your user, project, or local Claude Code settings, so the plugins and hooks you configured there stay out.
 - **Automatic approval needs two independent passes.**
   The second pass is told to find a reason not to approve.
@@ -248,8 +250,8 @@ Everything a run reads while carrying it out, in Slack or in a repository, is st
   Use a signing key that does not need presence for `git.signingKey`.
 - Commits use the git identity that applies to the state directory, and `standin doctor` prints it.
   If you set your identity with `includeIf "gitdir:..."`, add a matching block for the state directory.
-- Slack mentions arrive with a delay of up to `poll.slackSeconds`, and each poll uses Claude usage.
-  The same Slack app could read mentions directly with one more user scope, at no Claude cost.
+- Slack mentions arrive after up to `poll.slackSeconds`, plus the few seconds Slack takes to index a message for search.
+- Mentions from before standin first polled are never answered.
 - Review findings are posted as one summary note, not as inline diff comments.
 
 ## Development

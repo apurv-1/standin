@@ -15,7 +15,7 @@
   },
   "poll": {
     "gitlabSeconds": 60,
-    "slackSeconds": 300
+    "slackSeconds": 60
   },
   "limits": {
     "agentRunsPerDay": 500,
@@ -23,7 +23,6 @@
     "runBudgetUsd": 5
   },
   "models": {
-    "triage": "haiku",
     "work": "opus"
   },
   "git": {

@@ -7,30 +7,6 @@ const KILL_GRACE_MS = 5000;
 // A result object is a few KB. This only stops a runaway child from filling memory.
 const MAX_OUTPUT_BYTES = 20 * 1024 * 1024;
 
-// In headless mode the Slack connector is the account-level one, not the plugin.
-const SLACK_TOOL_PREFIX = 'mcp__claude_ai_Slack__';
-
-// Nothing outside this allow list can run in -p mode, so there is no deny list for the write tools.
-export const SLACK_READ_TOOLS: readonly string[] = [
-  'slack_search_public_and_private',
-  'slack_search_public',
-  'slack_read_thread',
-  'slack_read_channel',
-  // Read-only lookups: an instruction names a channel or a person, and these turn the name into an id.
-  'slack_search_channels',
-  'slack_search_users',
-].map((tool) => SLACK_TOOL_PREFIX + tool);
-
-/**
- * Every "slack-read" prompt begins with this. The connector's tools are deferred, so the model
- * cannot call them until ToolSearch has loaded them. The schema of such a run has a "toolError" string.
- */
-export const SLACK_READ_PREAMBLE = [
-  'Before anything else, call the ToolSearch tool with the query "slack search". That loads the Slack tools.',
-  'If the Slack tools do not load or a Slack call fails, do not guess and do not answer from memory: set "toolError" in the structured output to one sentence that says what failed, and leave the other fields empty.',
-  'Leave "toolError" empty when the Slack tools worked.',
-].join('\n');
-
 export class AgentBudgetError extends Error {
   constructor(message: string) {
     super(message);
@@ -61,11 +37,6 @@ function accessArgs(access: AgentRequest['access']): string[] {
         '--permission-mode',
         'acceptEdits',
       ];
-    case 'slack-read':
-      // The Slack connector comes from the claude.ai account, so no --restricted and no --strict-mcp-config.
-      // An empty --setting-sources keeps the owner's settings, plugins, and hooks out of the run.
-      // ToolSearch is the only built-in tool: it loads the deferred Slack tools.
-      return ['--setting-sources', '', '--tools', 'ToolSearch', '--allowedTools', SLACK_READ_TOOLS.join(',')];
   }
 }
 

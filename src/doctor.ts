@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { WebClient } from '@slack/web-api';
 import { configDir, loadConfig } from './config.ts';
 import { createGitlab } from './gitlab.ts';
+import { USER_READ_SCOPES } from './slackApi.ts';
 import type { Config } from './types.ts';
 
 const run = promisify(execFile);
@@ -93,6 +94,19 @@ export async function doctor(): Promise<boolean> {
           throw new Error(`the token belongs to ${auth.user_id ?? 'an unknown user'}, not to ${slack.ownerUserId}`);
         }
         return `posts as ${auth.user ?? auth.user_id}`;
+      },
+    ),
+    await check(
+      'slack read scopes',
+      `add the missing user token scopes to the standin app (see slack-app-manifest.yaml), reinstall it, and put the new xoxp- token in ${envFile}`,
+      async () => {
+        const auth = await new WebClient(slack.userToken, noRetry).auth.test();
+        const granted = new Set(auth.response_metadata?.scopes ?? []);
+        const missing = USER_READ_SCOPES.filter((scope) => !granted.has(scope));
+        if (missing.length > 0) throw new Error(`the user token is missing ${missing.join(', ')}`);
+        // One real search, so a token that has the scope but cannot search shows up here and not in the daemon log.
+        await new WebClient(slack.userToken, noRetry).search.messages({ query: `<@${slack.ownerUserId}>`, count: 1 });
+        return `can search, read threads, and look up channels and people`;
       },
     ),
     await check(
