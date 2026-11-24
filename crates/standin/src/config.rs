@@ -164,12 +164,10 @@ fn resolve_home(env: &dyn Fn(&str) -> Option<String>, macos: bool) -> Result<Pat
         }
         return Ok(expanded);
     }
-    if !macos {
-        if let Some(xdg) = env("XDG_CONFIG_HOME").map(PathBuf::from) {
-            // The XDG spec says a relative value must be ignored.
-            if xdg.is_absolute() {
-                return Ok(xdg.join("standin"));
-            }
+    if !macos && let Some(xdg) = env("XDG_CONFIG_HOME").map(PathBuf::from) {
+        // The XDG spec says a relative value must be ignored.
+        if xdg.is_absolute() {
+            return Ok(xdg.join("standin"));
         }
     }
     let home = user_home
@@ -1008,13 +1006,13 @@ fn check(config: &Config) -> Vec<Problem> {
             "must be a Slack team id, for example \"T012ABC\"".into(),
         );
     }
-    if let Some(name) = &owner.gitlab_username {
-        if !GITLAB_USERNAME.is_match(name) {
-            add(
-                "owner.gitlab_username",
-                "must be a GitLab username without \"@\"".into(),
-            );
-        }
+    if let Some(name) = &owner.gitlab_username
+        && !GITLAB_USERNAME.is_match(name)
+    {
+        add(
+            "owner.gitlab_username",
+            "must be a GitLab username without \"@\"".into(),
+        );
     }
 
     // The ids go into search queries, so anything but a plain group id is refused.
@@ -1030,15 +1028,15 @@ fn check(config: &Config) -> Vec<Problem> {
         );
     }
 
-    if let Some(host) = &config.gitlab.host {
-        if !HOST.is_match(host) {
-            add(
-                "gitlab.host",
-                "must be a host name without scheme or path, for example \"gitlab.com\", \
+    if let Some(host) = &config.gitlab.host
+        && !HOST.is_match(host)
+    {
+        add(
+            "gitlab.host",
+            "must be a host name without scheme or path, for example \"gitlab.com\", \
                  or \"\" to turn GitLab off"
-                    .into(),
-            );
-        }
+                .into(),
+        );
     }
     if !config
         .gitlab
@@ -1166,10 +1164,10 @@ fn check(config: &Config) -> Vec<Problem> {
         ("git.signing_key", config.git.signing_key.as_ref()),
         ("work_dir", config.work_dir.as_ref()),
     ] {
-        if let Some(path) = path {
-            if !path.is_absolute() {
-                add(key, "must be an absolute path or start with \"~/\"".into());
-            }
+        if let Some(path) = path
+            && !path.is_absolute()
+        {
+            add(key, "must be an absolute path or start with \"~/\"".into());
         }
     }
 

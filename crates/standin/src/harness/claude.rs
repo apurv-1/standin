@@ -292,10 +292,10 @@ pub fn feed_line(state: &mut StreamState, line: &str) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
         return;
     };
-    if state.session_id.is_none() {
-        if let Some(id) = value.get("session_id").and_then(|v| v.as_str()) {
-            state.session_id = Some(id.to_owned());
-        }
+    if state.session_id.is_none()
+        && let Some(id) = value.get("session_id").and_then(|v| v.as_str())
+    {
+        state.session_id = Some(id.to_owned());
     }
     match value.get("type").and_then(|t| t.as_str()) {
         Some("system") => {
@@ -336,10 +336,10 @@ pub fn feed_line(state: &mut StreamState, line: &str) {
                     .get("tool_use_id")
                     .and_then(|i| i.as_str())
                     .and_then(|id| state.tool_use_ids.get(id));
-                if let (true, Some(&index)) = (failed, index) {
-                    if let Some(call) = state.tool_calls.get_mut(index) {
-                        call.is_error = true;
-                    }
+                if let (true, Some(&index)) = (failed, index)
+                    && let Some(call) = state.tool_calls.get_mut(index)
+                {
+                    call.is_error = true;
                 }
             }
         }
@@ -400,10 +400,10 @@ pub fn finish(
 
     let failed = exit_code != Some(0) || is_error;
     if failed {
-        if let Some(session) = &request.resume {
-            if says_session_gone(stderr_tail) || says_session_gone(result_text) {
-                return Err(HarnessError::SessionGone(session.clone()));
-            }
+        if let Some(session) = &request.resume
+            && (says_session_gone(stderr_tail) || says_session_gone(result_text))
+        {
+            return Err(HarnessError::SessionGone(session.clone()));
         }
         if reason.contains("budget") {
             return Err(HarnessError::Budget {
@@ -596,16 +596,16 @@ impl GroupGuard {
 
     /// SIGTERM to the group, wait up to the grace period for the leader, then SIGKILL the group.
     async fn stop(&mut self) {
-        if let Some(pgid) = self.pgid {
-            if let Ok(mut kill) = signal_group(pgid, "TERM") {
-                let _ = kill.wait().await;
-            }
+        if let Some(pgid) = self.pgid
+            && let Ok(mut kill) = signal_group(pgid, "TERM")
+        {
+            let _ = kill.wait().await;
         }
         let exited = tokio::time::timeout(self.grace, self.child.wait()).await;
-        if let Some(pgid) = self.pgid {
-            if let Ok(mut kill) = signal_group(pgid, "KILL") {
-                let _ = kill.wait().await;
-            }
+        if let Some(pgid) = self.pgid
+            && let Ok(mut kill) = signal_group(pgid, "KILL")
+        {
+            let _ = kill.wait().await;
         }
         if exited.is_err() {
             let _ = self.child.start_kill();
