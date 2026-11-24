@@ -25,6 +25,8 @@
 
 pub mod context;
 pub mod prompts;
+#[cfg(test)]
+pub(crate) mod testkit;
 
 use std::rc::Rc;
 
