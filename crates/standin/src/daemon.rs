@@ -766,7 +766,7 @@ fn recent_entries(dir: &Path) -> Vec<PathBuf> {
 pub fn describe_conversation(key: &ConversationKey) -> String {
     match key {
         ConversationKey::SlackThread { channel, thread_ts } => {
-            format!("the Slack thread {thread_ts} in <#{channel}>")
+            format!("the Slack thread {thread_ts} in channel {channel}")
         }
         ConversationKey::OwnerDm { .. } => "your request in this DM".into(),
         ConversationKey::MergeRequest { project, iid } => format!("MR {project}!{iid}"),
