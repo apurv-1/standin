@@ -26,12 +26,12 @@
 //! destination lookups use, and which fill the name caches as they go.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::replace_em_dash;
+use super::{compare_ts, replace_em_dash};
 use crate::model::{MessageRef, SlackMessage};
 use crate::secrets::Secret;
 use crate::traits::{
@@ -714,7 +714,8 @@ impl SlackApi for SlackWeb {
         limit: u32,
     ) -> LocalFuture<'a, Result<Vec<SlackMessage>, ApiError>> {
         Box::pin(async move {
-            // Replies come oldest first; the newest `limit` are kept.
+            // Replies come oldest first; the newest `limit` are kept. Slack repeats the thread
+            // parent at the top of every page, so repeats are dropped by ts before the cut.
             let raw = self
                 .paged(
                     SlackIdentity::Owner,
@@ -724,10 +725,13 @@ impl SlackApi for SlackWeb {
                     usize::MAX,
                 )
                 .await?;
+            let mut seen = HashSet::new();
             let mut messages: Vec<SlackMessage> = raw
                 .iter()
                 .filter_map(|m| parse_message(m, channel))
+                .filter(|m| seen.insert(m.ts.clone()))
                 .collect();
+            messages.sort_by(|a, b| compare_ts(&a.ts, &b.ts));
             let keep = limit as usize;
             if messages.len() > keep {
                 messages.drain(..messages.len() - keep);
@@ -1175,7 +1179,7 @@ mod tests {
                 })),
                 ok(json!({
                     "ok": true,
-                    "messages": [{ "ts": "1.3", "user": "U1", "text": "c" }],
+                    "messages": [{ "ts": "1.1", "user": "U1", "text": "a" }, { "ts": "1.3", "user": "U1", "text": "c" }],
                     "response_metadata": { "next_cursor": "" },
                 })),
                 ok(json!({
