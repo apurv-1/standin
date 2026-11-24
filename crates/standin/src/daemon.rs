@@ -235,8 +235,13 @@ async fn wait_for_stop_signal() {
     }
 }
 
+/// How long a starting daemon keeps trying for the lock. A `daemon_running` probe holds a shared
+/// lock for a moment, and must never make a starting daemon give up.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
 /// Takes an exclusive lock on `path` for the life of the returned file. The OS drops the lock
-/// when the process dies, so a crash leaves nothing stale.
+/// when the process dies, so a crash leaves nothing stale. It keeps trying for `LOCK_WAIT`, so a
+/// status probe that holds the lock for an instant does not look like a second daemon.
 pub fn acquire_lock(path: &Path) -> anyhow::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -244,25 +249,37 @@ pub fn acquire_lock(path: &Path) -> anyhow::Result<std::fs::File> {
         .write(true)
         .open(path)
         .with_context(|| format!("could not open {}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-            "another standin daemon is already running on {}",
-            path.parent().unwrap_or(path).display()
-        ),
-        Err(std::fs::TryLockError::Error(err)) => {
-            Err(err).with_context(|| format!("could not lock {}", path.display()))
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "another standin daemon is already running on {}",
+                path.parent().unwrap_or(path).display()
+            ),
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("could not lock {}", path.display()));
+            }
         }
     }
 }
 
 /// True when a daemon holds the lock in this state directory.
+///
+/// It asks for a shared lock, never the exclusive one, so probes never block each other, and
+/// `acquire_lock` waits out the instant a probe holds it.
 pub fn daemon_running(state_dir: &Path) -> bool {
     let path = state_dir.join(LOCK_FILE);
-    let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) else {
+    let Ok(file) = std::fs::File::open(&path) else {
         return false;
     };
-    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
 }
 
 /// Checks that the tokens belong to the configured owner, and learns the bot and DM ids.
@@ -2138,6 +2155,24 @@ mod tests {
         drop(held);
         assert!(!daemon_running(dir.path()));
         assert!(acquire_lock(&path).is_ok());
+    }
+
+    #[test]
+    fn a_status_probe_cannot_make_a_starting_daemon_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOCK_FILE);
+        std::fs::write(&path, "").unwrap();
+        // A probe that holds its lock at the moment the daemon starts.
+        let probe = std::fs::File::open(&path).unwrap();
+        probe.try_lock_shared().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(probe);
+        });
+        let held = acquire_lock(&path);
+        release.join().unwrap();
+        assert!(held.is_ok(), "{held:?}");
+        assert!(daemon_running(dir.path()));
     }
 
     #[test]
