@@ -209,6 +209,23 @@ export interface SlackReader {
   readThread(channelId: string, threadTs: string): Promise<SlackThreadMessage[]>;
   /** Resolves a channel or person as the owner named it. Never guesses between several matches. */
   findDestination(target: string): Promise<SlackDestination>;
+  /** The message a Slack permalink points to, with its thread. Null for a link that is not to a Slack message. */
+  readLink(url: string): Promise<SlackLinkedThread | null>;
+  /** The latest messages of a conversation before `beforeTs`, oldest first. */
+  readRecent(channelId: string, beforeTs: string, limit: number): Promise<SlackThreadMessage[]>;
+}
+
+/** A Slack message the owner linked to, and the thread it belongs to. */
+export interface SlackLinkedThread {
+  url: string;
+  channelId: string;
+  /** Channel name with a leading "#", or empty for a direct message. */
+  channelName: string;
+  /** The linked message. */
+  ts: string;
+  /** The thread root. A reply in this thread goes here. */
+  threadTs: string;
+  thread: SlackThreadMessage[];
 }
 
 export interface SlackMention {
@@ -231,7 +248,7 @@ export interface EventPayloads {
   gitlab_mention: { todo: GitlabTodo };
   slack_mention: { mention: SlackMention };
   /** A DM the owner sent to the standin bot. `text` is a trusted instruction. `ts` is the timestamp id of the DM. */
-  owner_instruction: { text: string; ts: string };
+  owner_instruction: { text: string; ts: string; channel?: string };
 }
 
 /** "skipped" marks something that already existed when standin first polled. It is remembered but never handled. */
@@ -525,9 +542,10 @@ export interface NotifierHooks {
   onCommand(command: 'pause' | 'resume' | 'status'): Promise<string>;
   /**
    * The owner sent any other DM text, which is an instruction. `ts` is the timestamp id of the DM.
+   * `channel` is the owner's DM with the bot, where the instruction was written.
    * Returns the acknowledgement text to post.
    */
-  onInstruction(text: string, ts: string): Promise<string>;
+  onInstruction(text: string, ts: string, channel: string): Promise<string>;
 }
 
 // ---------- Wiring ----------

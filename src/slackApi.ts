@@ -1,5 +1,5 @@
 import { WebClient } from '@slack/web-api';
-import type { SlackMention, SlackReader, SlackThreadMessage } from './types.ts';
+import type { SlackLinkedThread, SlackMention, SlackReader, SlackThreadMessage } from './types.ts';
 
 /** Calls one Slack Web API method with the owner's user token. */
 export type SlackCall = (method: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -82,6 +82,25 @@ function threadTsOf(permalink: string, ts: string): string {
   }
 }
 
+/** Channel, message ts, and thread root of a Slack message permalink. Null for any other URL. */
+export function parsePermalink(url: string): { channelId: string; ts: string; threadTs: string | null } | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' || !parsed.hostname.endsWith('.slack.com')) return null;
+  const path = /^\/archives\/([CDG][A-Z0-9]+)\/p(\d{10})(\d{6})$/.exec(parsed.pathname);
+  if (!path) return null;
+  const thread = parsed.searchParams.get('thread_ts');
+  return {
+    channelId: path[1] ?? '',
+    ts: `${path[2]}.${path[3]}`,
+    threadTs: thread !== null && /^\d+\.\d+$/.test(thread) ? thread : null,
+  };
+}
+
 function personName(user: Raw): string {
   const profile = record(user.profile);
   return str(profile.display_name) || str(profile.real_name) || str(user.real_name) || str(user.name);
@@ -101,6 +120,35 @@ export function createSlackReader(call: SlackCall, ownerUserId: string): SlackRe
     }
     names.set(userId, name);
     return name;
+  }
+
+  async function readThread(channelId: string, threadTs: string): Promise<SlackThreadMessage[]> {
+    const response = await call('conversations.replies', { channel: channelId, ts: threadTs, limit: 200 });
+    return toThread(list(response.messages).slice(-MAX_THREAD_MESSAGES));
+  }
+
+  /** Writes people and groups in message text as @name, so a model can tell who is meant. */
+  async function readable(text: string): Promise<string> {
+    // A group mention carries its handle only sometimes. Without it, the group id stands in.
+    let out = text.replace(/<!subteam\^(S[A-Z0-9]+)(?:\|(@[^>]+))?>/g, (_m, id: string, handle?: string) => handle ?? `@group ${id}`);
+    for (const id of new Set([...out.matchAll(/<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/g)].map((m) => m[1] ?? ''))) {
+      const name = await nameOf(id);
+      out = out.replace(new RegExp(`<@${id}(?:\\|[^>]*)?>`, 'g'), `@${name}`);
+    }
+    return out;
+  }
+
+  async function toThread(messages: Raw[]): Promise<SlackThreadMessage[]> {
+    const thread: SlackThreadMessage[] = [];
+    for (const message of messages) {
+      const userId = str(message.user);
+      thread.push({
+        user: userId === '' ? str(message.username) || 'unknown' : await nameOf(userId),
+        ts: str(message.ts),
+        text: (await readable(str(message.text))).slice(0, MAX_TEXT),
+      });
+    }
+    return thread;
   }
 
   async function paged(method: string, args: Raw, key: string): Promise<Raw[]> {
@@ -160,18 +208,29 @@ export function createSlackReader(call: SlackCall, ownerUserId: string): SlackRe
       return [...found.values()].sort((a, b) => compareTs(a.ts, b.ts));
     },
 
-    async readThread(channelId, threadTs) {
-      const response = await call('conversations.replies', { channel: channelId, ts: threadTs, limit: 200 });
-      const thread: SlackThreadMessage[] = [];
-      for (const message of list(response.messages).slice(-MAX_THREAD_MESSAGES)) {
-        const userId = str(message.user);
-        thread.push({
-          user: userId === '' ? str(message.username) || 'unknown' : await nameOf(userId),
-          ts: str(message.ts),
-          text: str(message.text).slice(0, MAX_TEXT),
-        });
-      }
-      return thread;
+    readThread,
+
+    async readLink(url) {
+      const link = parsePermalink(url);
+      if (link === null) return null;
+      const threadTs = link.threadTs ?? link.ts;
+      const info = record((await call('conversations.info', { channel: link.channelId })).channel);
+      const thread = await readThread(link.channelId, threadTs);
+      const linked: SlackLinkedThread = {
+        url,
+        channelId: link.channelId,
+        channelName: info.is_im === true || info.is_mpim === true ? '' : `#${str(info.name)}`,
+        ts: link.ts,
+        threadTs,
+        thread,
+      };
+      return linked;
+    },
+
+    async readRecent(channelId, beforeTs, limit) {
+      const response = await call('conversations.history', { channel: channelId, latest: beforeTs, inclusive: false, limit });
+      // History comes newest first.
+      return toThread(list(response.messages).reverse());
     },
 
     async findDestination(target) {

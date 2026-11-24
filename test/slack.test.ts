@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createSlackReader, mentionQuery, mentions } from '../src/slackApi.ts';
+import { createSlackReader, mentionQuery, mentions, parsePermalink } from '../src/slackApi.ts';
 import type { SlackCall } from '../src/slackApi.ts';
 import { pollSlack } from '../src/sources/slack.ts';
 import type { Deps, SlackMention, SlackReader, Store } from '../src/types.ts';
@@ -165,6 +165,49 @@ test('findDestination takes ids from Slack references, and resolves names only w
   assert.ok(!none.found && /found no Slack channel or person named "#nowhere"/.test(none.note));
   const gone = await reader.findDestination('gone');
   assert.equal(gone.found, false);
+});
+
+test('parsePermalink reads channel, message, and thread from Slack links only', () => {
+  assert.deepEqual(parsePermalink('https://acme.slack.com/archives/C0PLAT/p1795494211595039?thread_ts=1795492541.995079&cid=C0PLAT'), {
+    channelId: 'C0PLAT',
+    ts: '1795494211.595039',
+    threadTs: '1795492541.995079',
+  });
+  assert.deepEqual(parsePermalink('https://acme.slack.com/archives/D0DM/p1795494211595039'), { channelId: 'D0DM', ts: '1795494211.595039', threadTs: null });
+  assert.equal(parsePermalink('https://evil.example.com/archives/C0PLAT/p1795494211595039'), null);
+  assert.equal(parsePermalink('http://acme.slack.com/archives/C0PLAT/p1795494211595039'), null);
+  assert.equal(parsePermalink('not a url'), null);
+});
+
+test('readLink reads the whole thread of the linked message, and readRecent returns history oldest first', async () => {
+  const { call, calls } = fakeCall({
+    'conversations.info': () => ({ channel: { name: 'platform-engg' } }),
+    'conversations.replies': () => ({
+      messages: [
+        { user: 'U0R', ts: '1795492541.995079', text: 'root' },
+        { user: 'U0A', ts: '1795494211.595039', text: '<@U0R> / <!subteam^S0UI|@ui> please check, <@U0R|rajeev> <!subteam^S0WEB>' },
+      ],
+    }),
+    'conversations.history': () => ({ messages: [{ user: 'U0A', ts: '2.0', text: 'newer' }, { user: 'U0R', ts: '1.0', text: 'older' }] }),
+    'users.info': (args) => ({ user: { real_name: args.user === 'U0A' ? 'Ashwani' : 'Rajeev' } }),
+  });
+  const reader = createSlackReader(call, OWNER);
+  const url = 'https://acme.slack.com/archives/C0PLAT/p1795494211595039?thread_ts=1795492541.995079';
+  const link = await reader.readLink(url);
+  assert.deepEqual(link, {
+    url,
+    channelId: 'C0PLAT',
+    channelName: '#platform-engg',
+    ts: '1795494211.595039',
+    threadTs: '1795492541.995079',
+    thread: [
+      { user: 'Rajeev', ts: '1795492541.995079', text: 'root' },
+      { user: 'Ashwani', ts: '1795494211.595039', text: '@Rajeev / @ui please check, @Rajeev @group S0WEB' },
+    ],
+  });
+  assert.equal(await reader.readLink('https://example.com/x'), null);
+  assert.deepEqual((await reader.readRecent('D0OWNER', '3.0', 12)).map((m) => m.text), ['older', 'newer']);
+  assert.deepEqual(calls.find((c) => c.method === 'conversations.history')?.args, { channel: 'D0OWNER', latest: '3.0', inclusive: false, limit: 12 });
 });
 
 // ---------- pollSlack ----------

@@ -258,7 +258,7 @@ export function createApprovals(ctx: ApprovalsContext): Approvals {
           // Everything above already established that the owner wrote this text, so it is an instruction.
           let reply: string;
           try {
-            reply = await hooks.onInstruction(text, message.ts);
+            reply = await hooks.onInstruction(text, message.ts, dmChannel);
           } catch (err) {
             ctx.log('approvals: instruction failed', { error: errorText(err) });
             reply = `Could not take that instruction: ${errorText(err)}`;

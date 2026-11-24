@@ -210,18 +210,16 @@ export async function onCommand(command: 'pause' | 'resume' | 'status', ctx: Dae
   return statusText(store, config);
 }
 
-const COMMAND_HINT = 'Other commands: pause, resume, status.';
-
 /**
  * Queues a DM instruction from the owner. The Slack layer already verified the sender.
  * Slack can deliver one DM twice, so the DM timestamp is the dedupe key. Returns the acknowledgement to post.
  */
-export async function onInstruction(text: string, ts: string, ctx: DaemonContext): Promise<string> {
+export async function onInstruction(text: string, ts: string, channel: string, ctx: DaemonContext): Promise<string> {
   const { store } = ctx.deps;
-  if (store.insertEvent('owner_instruction', `dm:${ts}`, { text, ts }) === null) return 'Already working on that one.';
+  if (store.insertEvent('owner_instruction', `dm:${ts}`, { text, ts, channel }) === null) return 'Already working on that one.';
   ctx.deps.log('instruction queued', { ts });
   if (isPaused(store)) return 'Queued, but standin is paused. Send "resume" and I will start on it.';
-  return `On it. I will ask you before anything is sent or pushed.\n${COMMAND_HINT}`;
+  return 'On it.';
 }
 
 async function pauseForBudget(ctx: DaemonContext): Promise<void> {
@@ -413,7 +411,7 @@ export async function runDaemon(): Promise<void> {
     onDecision: (id, decision, editedBody) =>
       track(ready.promise.then((ctx) => onDecision(id, decision, editedBody, ctx))),
     onCommand: (command) => ready.promise.then((ctx) => onCommand(command, ctx)),
-    onInstruction: (text, ts) => ready.promise.then((ctx) => onInstruction(text, ts, ctx)),
+    onInstruction: (text, ts, channel) => ready.promise.then((ctx) => onInstruction(text, ts, channel, ctx)),
   });
   const ctx: DaemonContext = { deps, notifier, handleEvent };
   await recover(ctx);

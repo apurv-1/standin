@@ -128,6 +128,8 @@ function harness(options: Options = {}): Harness {
         ];
       },
       findDestination: async () => assert.fail('handlers never resolve destinations'),
+      readLink: async () => assert.fail('handlers never read links'),
+      readRecent: async () => assert.fail('handlers never read DMs'),
     },
     tell: async () => assert.fail('only instructions tell the owner'),
     log: (message) => {

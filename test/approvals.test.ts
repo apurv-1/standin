@@ -346,7 +346,7 @@ interface Harness {
   views: { triggerId: string; view: ModalView }[];
   decisions: { id: number; decision: Decision; editedBody: string | undefined }[];
   commands: string[];
-  instructions: { text: string; ts: string }[];
+  instructions: { text: string; ts: string; channel: string }[];
   logs: string[];
   acks: (Record<string, unknown> | undefined)[];
   slackMessages: { id: number; channel: string; ts: string }[];
@@ -414,9 +414,9 @@ function harness(options: HarnessOptions = {}): Harness {
         h.commands.push(command);
         return `ran ${command}`;
       },
-      async onInstruction(text, ts) {
+      async onInstruction(text, ts, channel) {
         if (text === 'explode') throw new Error('store is closed');
-        h.instructions.push({ text, ts });
+        h.instructions.push({ text, ts, channel });
         return 'On it.';
       },
     },
@@ -688,7 +688,7 @@ test('DM commands from the owner are routed, and any other text is an instructio
   // Slack encodes "&", "<" and ">" in message text. The instruction carries what the owner typed.
   await h.approvals.handleMessage(dm('  Tell <@U2> the deploy &amp; rollback are done, 1 &lt; 2 \n', { ts: '1700000001.000200' }), h.ack);
   assert.equal(h.commands.length, 3);
-  assert.deepEqual(h.instructions, [{ text: 'Tell <@U2> the deploy & rollback are done, 1 < 2', ts: '1700000001.000200' }]);
+  assert.deepEqual(h.instructions, [{ text: 'Tell <@U2> the deploy & rollback are done, 1 < 2', ts: '1700000001.000200', channel: DM }]);
   assert.equal(h.posts[3]?.text, 'On it.');
 
   // No text, or no message ts to dedupe on: help, and nothing is queued.

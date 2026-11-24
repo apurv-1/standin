@@ -552,13 +552,13 @@ test('startup recovery keeps the worktree of a pending new MR, and a rejected on
 
 test('an instruction is queued once per DM, also while paused, and the worker hands it to the handler', async () => {
   const { ctx, store } = setup('ask');
-  assert.match(await onInstruction('tell Priya I am late', '1700000000.000100', ctx), /^On it\..*\n.*pause, resume, status/);
+  assert.match(await onInstruction('tell Priya I am late', '1700000000.000100', 'D0OWNER', ctx), /^On it\.$/);
   // Slack delivers a DM again after a reconnect.
-  assert.equal(await onInstruction('tell Priya I am late', '1700000000.000100', ctx), 'Already working on that one.');
+  assert.equal(await onInstruction('tell Priya I am late', '1700000000.000100', 'D0OWNER', ctx), 'Already working on that one.');
   assert.equal(store.countEvents('new'), 1);
 
   await onCommand('pause', ctx);
-  assert.match(await onInstruction('open an MR', '1700000002.000100', ctx), /paused.*resume/);
+  assert.match(await onInstruction('open an MR', '1700000002.000100', 'D0OWNER', ctx), /paused.*resume/);
   assert.equal(store.countEvents('new'), 2);
   await onCommand('resume', ctx);
 
@@ -568,7 +568,7 @@ test('an instruction is queued once per DM, also while paused, and the worker ha
     return [];
   };
   assert.equal(await workOnce(ctx), true);
-  assert.deepEqual(seen, [['owner_instruction', 'dm:1700000000.000100', { text: 'tell Priya I am late', ts: '1700000000.000100' }]]);
+  assert.deepEqual(seen, [['owner_instruction', 'dm:1700000000.000100', { text: 'tell Priya I am late', ts: '1700000000.000100', channel: 'D0OWNER' }]]);
 });
 
 test('an instruction draft waits for the owner under an "auto" policy', async () => {
