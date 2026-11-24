@@ -752,19 +752,7 @@ fn valid_discussion_id(id: &str) -> bool {
 
 /// The rules of `git check-ref-format --branch`, plus no leading "-".
 pub fn valid_branch_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 255
-        && !name.starts_with(['-', '/', '.'])
-        && !name.ends_with(['/', '.'])
-        && !name.ends_with(".lock")
-        && !name.contains("..")
-        && !name.contains("//")
-        && !name.contains("@{")
-        && !name.contains("/.")
-        && name != "@"
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+    crate::repos::valid_branch_name(name)
 }
 
 fn valid_project(project: &str) -> bool {
