@@ -13,7 +13,7 @@
 //! | `harness/*`, `bridge/*` | harness and bridge engineer |
 //! | `policy.rs`, `executor.rs`, `repos.rs` | policy and executor engineer |
 //! | `handlers/*` | handlers engineer |
-//! | `daemon.rs`, `cli.rs`, `power.rs`, `main.rs` | integrator |
+//! | `daemon.rs`, `cli.rs`, `doctor.rs`, `service.rs`, `power.rs`, `main.rs` | integrator |
 //!
 //! Every module codes against `model` and `traits` only, never against another module's internals.
 
@@ -21,6 +21,7 @@ pub mod bridge;
 pub mod cli;
 pub mod config;
 pub mod daemon;
+pub mod doctor;
 pub mod executor;
 pub mod gitlab;
 pub mod handlers;
@@ -30,6 +31,7 @@ pub mod policy;
 pub mod power;
 pub mod repos;
 pub mod secrets;
+pub mod service;
 pub mod slack;
 pub mod store;
 pub mod traits;

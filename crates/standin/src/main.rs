@@ -1,9 +1,11 @@
-//! The `standin` binary. Owner: the integrator.
+//! The `standin` binary.
 
 use clap::Parser;
 
 fn main() -> std::process::ExitCode {
     let cli = standin::cli::Cli::parse();
+    standin::cli::init_logging(&cli.command);
+    // One thread, as the design asks: everything waits on sockets, timers and child processes.
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
