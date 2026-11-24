@@ -1,0 +1,37 @@
+#!/bin/sh
+# Starts the standin daemon for the LaunchAgent in Standin.app/Contents/Library/LaunchAgents.
+#
+# launchd starts agents with a bare environment and cannot expand "~", so this script:
+#   1. resolves STANDIN_HOME, defaulting to ~/Library/Application Support/Standin,
+#   2. adds the folders where the claude CLI is usually installed to PATH,
+#   3. appends the daemon's output to STANDIN_HOME/state/logs/daemon.log,
+#   4. replaces itself with Contents/Helpers/standin daemon.
+# The menu bar app uses the same folders, so "Open Log" finds this file.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+binary="$here/../Helpers/standin"
+
+: "${HOME:?HOME is not set}"
+home=${STANDIN_HOME:-"$HOME/Library/Application Support/Standin"}
+case $home in
+    "~") home=$HOME ;;
+    "~/"*) home="$HOME/${home#"~/"}" ;;
+esac
+export STANDIN_HOME="$home"
+
+path=${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}
+for dir in "$HOME/.local/bin" "$HOME/.claude/local" /opt/homebrew/bin /usr/local/bin; do
+    case ":$path:" in
+        *":$dir:"*) ;;
+        *) path="$path:$dir" ;;
+    esac
+done
+export PATH="$path"
+
+# Everything standin creates is for the owner only.
+umask 077
+log_dir="$home/state/logs"
+mkdir -p "$log_dir"
+
+exec "$binary" daemon >>"$log_dir/daemon.log" 2>&1

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The daemon LaunchAgent that the menu bar app registers with SMAppService when "Start at Login"
+  is on. It lives in Standin.app/Contents/Library/LaunchAgents, so it always runs the binary in
+  the installed app. The label differs from dev.standin.daemon, which `standin install` uses.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.standin.app.daemon</string>
+  <!--
+    A small script next to the binary. launchd cannot expand "~" or add folders to PATH, so the
+    script finds the claude CLI, picks the log file under STANDIN_HOME, and then runs
+    Contents/Helpers/standin daemon.
+  -->
+  <key>BundleProgram</key>
+  <string>Contents/Resources/standin-agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>standin-agent</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- The daemon and the script both expand the leading "~/". -->
+    <key>STANDIN_HOME</key>
+    <string>~/Library/Application Support/Standin</string>
+  </dict>
+  <!-- Shows the app's name and icon for this item in System Settings, Login Items. -->
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>dev.standin.Standin</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart after a crash, but not after a clean exit. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>
