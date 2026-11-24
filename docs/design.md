@@ -123,6 +123,18 @@ For the owner's own requests.
 - Shell, file edits and subagents are allowed.
   The shell runs inside Claude Code's sandbox, passed with `--settings`, so it can write only inside its working directory.
   This is verified: a write to `~` fails with "Operation not permitted".
+- Edit and Write run inside the CLI, outside the sandbox, so permission rules in the same `--settings` confine them.
+  They are never allowed by bare name, which would allow any path.
+  The only allow rule is `Edit(//<working directory>/**)`, and `permissions.blockWritesOutsideWorkingDirectories` refuses edits anywhere else, even when the owner's own settings allow a bare `Edit`.
+- The run cannot read standin's home or the usual credential folders, with the shell or with the file tools.
+  The credential folders are `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.config/glab-cli`, `~/.netrc`, `~/.gnupg` and `~/Library/Keychains`.
+  `sandbox.filesystem.denyRead` keeps the shell out of the whole home, and `allowRead` opens only the run's working directory and the bare clones its worktree needs.
+  The working directory sits inside the home, and a deny rule cannot be lifted by an allow rule, so the file tools get `Read(...)` and `Edit(...)` deny rules for each other entry instead: the config, `.env`, the state database, the logs, the bridge socket, and other runs' directories and worktrees.
+  A run directory created after the run started is kept from the shell, but not from the file tools.
+- WebFetch, WebSearch and read-only connector tools are allowed only when the owner wrote everything the run reads.
+  That means no promotion, only the owner's events, only owner context pieces, no checked out repository, and a resumed session that saw nothing else either.
+  Promoted work, linked threads or MRs, a DM history that holds standin's own lines, and worktree runs lose them, and they are denied by name so the owner's own allow rules cannot bring them back.
+  A web fetch is also a way to send data out, so a run that read other people's text never gets one.
 - Connector tools are allowed only when their names read as reads.
   At startup standin asks the CLI for the tool list (the `system/init` line, before any model call) and builds an allowlist from names matching `search|read|get|list|fetch|view|query|lookup|describe|history`.
   Every other connector tool, such as send, post, create, update or delete, is denied with `--disallowedTools`.

@@ -39,8 +39,8 @@ use uuid::Uuid;
 
 use crate::config::{Config, Paths};
 use crate::executor::{REVIEWED_HEAD_VERSION, neutralize_quick_actions, reviewed_head_key};
-use crate::harness::LaneSetup;
 use crate::harness::tools::ConnectorAllowlist;
+use crate::harness::{LaneSetup, OwnerContent};
 use crate::model::{
     ActionKind, ActionTarget, CARD_TTL, ChangeSpec, ConversationKey, Event, EventPayload, Evidence,
     Lane, NewProposal, PreparedChange, ProjectInfo, ProposalDraft, RunOutput, RunRecord,
@@ -163,7 +163,14 @@ pub fn clean_text(text: &str, max: usize) -> String {
 /// Builds the per-lane setup. Production uses the harness and bridge modules; tests use a fake
 /// so the run flow can be tested on its own.
 pub(crate) trait LaneFactory {
-    fn owner(&self, config: &Config, allowlist: &ConnectorAllowlist, cwd: &Path) -> LaneSetup;
+    fn owner(
+        &self,
+        config: &Config,
+        paths: &Paths,
+        allowlist: &ConnectorAllowlist,
+        cwd: &Path,
+        content: OwnerContent,
+    ) -> LaneSetup;
     fn research(&self, config: &Config, mcp_config: &Path, cwd: &Path) -> LaneSetup;
     fn write_mcp_config(
         &self,
@@ -177,8 +184,15 @@ pub(crate) trait LaneFactory {
 struct HarnessLanes;
 
 impl LaneFactory for HarnessLanes {
-    fn owner(&self, config: &Config, allowlist: &ConnectorAllowlist, cwd: &Path) -> LaneSetup {
-        crate::harness::owner_lane(config, allowlist, cwd)
+    fn owner(
+        &self,
+        config: &Config,
+        paths: &Paths,
+        allowlist: &ConnectorAllowlist,
+        cwd: &Path,
+        content: OwnerContent,
+    ) -> LaneSetup {
+        crate::harness::owner_lane(config, paths, allowlist, cwd, content)
     }
 
     fn research(&self, config: &Config, mcp_config: &Path, cwd: &Path) -> LaneSetup {
@@ -260,6 +274,27 @@ fn requester(work: &WorkItem, store: &dyn Store) -> Result<Option<Event>, StoreE
         .cloned())
 }
 
+/// Who wrote what an owner lane run will read. The run may reach outside the machine only when the
+/// owner wrote all of it: no promotion, only the owner's events, only owner context pieces, no
+/// checked out repository, and a resumed session that saw nothing else either.
+fn owner_content(
+    work: &WorkItem,
+    pack: Option<&ContextPack>,
+    session: Option<&SessionRef>,
+    has_workspace: bool,
+) -> OwnerContent {
+    let owner_only = !work.is_promoted()
+        && !has_workspace
+        && work.events.iter().all(|e| e.trust == Trust::Owner)
+        && pack.is_none_or(|p| p.pieces.iter().all(|piece| piece.trust == Trust::Owner))
+        && session.is_none_or(|s| s.owner_only);
+    if owner_only {
+        OwnerContent::OwnerOnly
+    } else {
+        OwnerContent::Mixed
+    }
+}
+
 async fn run_work(
     work: &WorkItem,
     owner_text: Option<&str>,
@@ -318,13 +353,19 @@ async fn run_work(
 
     let token = (lane == Lane::Research).then(|| deps.reads.open_run(run_id));
     let outcome = async {
-        let setup = match &token {
-            None => lanes.owner(config, &deps.allowlist, &cwd),
-            Some(token) => {
-                let mcp =
-                    lanes.write_mcp_config(&cwd, &deps.exe, &deps.paths.bridge_socket, token)?;
-                lanes.research(config, &mcp, &cwd)
-            }
+        let setup_for = |content: OwnerContent| -> Result<LaneSetup, HandlerError> {
+            Ok(match &token {
+                None => lanes.owner(config, &deps.paths, &deps.allowlist, &cwd, content),
+                Some(token) => {
+                    let mcp = lanes.write_mcp_config(
+                        &cwd,
+                        &deps.exe,
+                        &deps.paths.bridge_socket,
+                        token,
+                    )?;
+                    lanes.research(config, &mcp, &cwd)
+                }
+            })
         };
         let mut pack = None;
         let prompt = match &session {
@@ -339,32 +380,42 @@ async fn run_work(
                 prompt
             }
         };
-        let request = |prompt: String, resume: Option<String>| crate::model::RunRequest {
-            run_id,
-            conversation: work.conversation.key.clone(),
-            lane,
-            model: setup.model.clone(),
-            prompt,
-            output_schema: prompts::run_output_schema(),
-            grant: setup.grant.clone(),
-            budget_usd: setup.budget_usd,
-            cwd: setup.cwd.clone(),
-            resume,
-            timeout: Duration::from_secs(u64::from(config.limits.run_timeout_minutes) * 60),
-        };
+        let mut content = owner_content(work, pack.as_ref(), session.as_ref(), workspace.is_some());
+        let mut setup = setup_for(content)?;
+        let request =
+            |setup: &LaneSetup, prompt: String, resume: Option<String>| crate::model::RunRequest {
+                run_id,
+                conversation: work.conversation.key.clone(),
+                lane,
+                model: setup.model.clone(),
+                prompt,
+                output_schema: prompts::run_output_schema(),
+                grant: setup.grant.clone(),
+                budget_usd: setup.budget_usd,
+                cwd: setup.cwd.clone(),
+                resume,
+                timeout: Duration::from_secs(u64::from(config.limits.run_timeout_minutes) * 60),
+            };
         let resume_id = session.as_ref().map(|s| s.id.clone());
-        let result = match deps.harness.run(request(prompt, resume_id.clone())).await {
+        let result = match deps
+            .harness
+            .run(request(&setup, prompt, resume_id.clone()))
+            .await
+        {
             Err(HarnessError::SessionGone(_)) if resume_id.is_some() => {
-                // The CLI lost the session. Start over once with the full prompt.
+                // The CLI lost the session. Start over once with the full prompt, and judge the
+                // tools again by the new pack.
                 session = None;
                 let built = build_pack(work, deps, workspace.as_ref()).await?;
                 let prompt = full_prompt(lane, work, &built, owner_text, style);
+                content = owner_content(work, Some(&built), None, workspace.is_some());
                 pack = Some(built);
-                deps.harness.run(request(prompt, None)).await?
+                setup = setup_for(content)?;
+                deps.harness.run(request(&setup, prompt, None)).await?
             }
             other => other?,
         };
-        Ok::<_, HandlerError>((setup, pack, result))
+        Ok::<_, HandlerError>((setup, pack, result, content))
     }
     .await;
 
@@ -373,7 +424,7 @@ async fn run_work(
         Some(_) => deps.reads.close_run(run_id).len() as u32,
         None => 0,
     };
-    let (setup, pack, result) = match outcome {
+    let (setup, pack, result, content) = match outcome {
         Ok(done) => done,
         Err(err) => {
             if fresh_worktree && let Some(ws) = &workspace {
@@ -393,6 +444,7 @@ async fn run_work(
         last_used_at: finished,
         cost_usd: session.as_ref().map_or(0.0, |s| s.cost_usd) + result.cost_usd,
         runs: session.as_ref().map_or(0, |s| s.runs) + 1,
+        owner_only: lane == Lane::Owner && content == OwnerContent::OwnerOnly,
     };
     let mut run = RunRecord {
         run_id,
@@ -1220,16 +1272,20 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct FakeLanes {
         calls: RefCell<Vec<String>>,
+        contents: RefCell<Vec<OwnerContent>>,
     }
 
     impl LaneFactory for FakeLanes {
         fn owner(
             &self,
             _config: &Config,
+            _paths: &Paths,
             _allowlist: &ConnectorAllowlist,
             cwd: &Path,
+            content: OwnerContent,
         ) -> LaneSetup {
             self.calls.borrow_mut().push("owner".into());
+            self.contents.borrow_mut().push(content);
             LaneSetup {
                 lane: Lane::Owner,
                 model: ModelSpec::default(),
@@ -1238,6 +1294,10 @@ pub(crate) mod tests {
                     allowed_tools: vec!["Read".into()],
                     disallowed_tools: vec![],
                     writable_dir: cwd.to_path_buf(),
+                    deny_read: vec![],
+                    shell_deny_read: vec![],
+                    shell_allow_read: vec![],
+                    outside_reads: content == OwnerContent::OwnerOnly,
                 },
                 cwd: cwd.to_path_buf(),
             }
@@ -1551,6 +1611,7 @@ pub(crate) mod tests {
             last_used_at: t0(),
             cost_usd: 1.0,
             runs: 2,
+            owner_only: false,
         });
         let handled = run_work(&work, None, &s.deps, &FakeLanes::default())
             .await
@@ -1582,6 +1643,7 @@ pub(crate) mod tests {
             last_used_at: t0(),
             cost_usd: 0.0,
             runs: 1,
+            owner_only: false,
         };
         work.conversation.session = Some(base.clone());
         run_work(&work, None, &s.deps, &FakeLanes::default())
@@ -1616,6 +1678,7 @@ pub(crate) mod tests {
             last_used_at: t0(),
             cost_usd: 1.0,
             runs: 2,
+            owner_only: false,
         });
         s.store.pending.borrow_mut().push(Proposal {
             id: 1,
@@ -1764,6 +1827,9 @@ pub(crate) mod tests {
         assert_eq!(choose_lane(&work), Lane::Owner);
         let handled = run_work(&work, None, &s.deps, &lanes).await.unwrap();
         assert_eq!(lanes.calls.borrow().as_slice(), ["owner"]);
+        // Other people's MR text and repository files: no web, no connectors.
+        assert_eq!(lanes.contents.borrow().as_slice(), [OwnerContent::Mixed]);
+        assert!(!handled.session.as_ref().unwrap().owner_only);
         let log = s.repos.log();
         assert_eq!(log[0], "worktree g/r refs/merge-requests/3/head");
         assert_eq!(log[1], "commit /state/worktrees/w1 fix: rename the thing");
@@ -1972,6 +2038,90 @@ pub(crate) mod tests {
         assert!(request.cwd.starts_with(&s.deps.paths.runs_dir));
         assert_eq!(handled.proposals[0].decision, PolicyDecision::Auto);
         assert_eq!(handled.proposals[0].trust, Trust::Owner);
+    }
+
+    fn owner_grant(request: &crate::model::RunRequest) -> (bool, Vec<String>, Vec<String>) {
+        match &request.grant {
+            ToolGrant::Owner {
+                outside_reads,
+                allowed_tools,
+                disallowed_tools,
+                ..
+            } => (
+                *outside_reads,
+                allowed_tools.clone(),
+                disallowed_tools.clone(),
+            ),
+            ToolGrant::Research { .. } => panic!("owner grant expected"),
+        }
+    }
+
+    fn dm_answer() -> Vec<Result<serde_json::Value, HarnessError>> {
+        vec![Ok(output(vec![proposal_json(
+            "dm_owner",
+            serde_json::json!({"type": "owner_dm"}),
+            Some("done"),
+        )]))]
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_owners_own_request_may_use_the_web_but_never_read_standins_files() {
+        let s = setup(dm_answer(), None);
+        let handled = handle(&owner_dm_work("what is up"), &s.deps).await.unwrap();
+        let request = &s.harness.requests.borrow()[0];
+        let (outside_reads, allowed, _) = owner_grant(request);
+        assert!(outside_reads);
+        assert!(allowed.iter().any(|t| t == "WebFetch"));
+        let ToolGrant::Owner { deny_read, .. } = &request.grant else {
+            unreachable!()
+        };
+        assert!(deny_read.contains(&s.deps.paths.env_file));
+        assert!(deny_read.contains(&s.deps.paths.config_file));
+        assert!(deny_read.contains(&s.deps.paths.db));
+        assert!(handled.session.unwrap().owner_only);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_linked_thread_from_someone_else_drops_the_web_and_connectors() {
+        let s = setup(dm_answer(), None);
+        let work =
+            owner_dm_work("summarize https://acme.slack.com/archives/C1/p1700000000000100 for me");
+        let handled = handle(&work, &s.deps).await.unwrap();
+        let request = &s.harness.requests.borrow()[0];
+        assert!(request.prompt.contains("can you look?"));
+        let (outside_reads, allowed, disallowed) = owner_grant(request);
+        assert!(!outside_reads);
+        assert!(!allowed.iter().any(|t| t.starts_with("Web")));
+        assert!(disallowed.iter().any(|t| t == "WebFetch"));
+        assert!(disallowed.iter().any(|t| t == "WebSearch"));
+        assert!(!handled.session.unwrap().owner_only);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resumed_session_that_saw_other_text_stays_without_the_web() {
+        let s = setup(dm_answer(), None);
+        let mut work = owner_dm_work("and now?");
+        let cwd = s.deps.paths.runs_dir.join("old");
+        std::fs::create_dir_all(&cwd).unwrap();
+        work.conversation.session = Some(SessionRef {
+            harness: HarnessKind::Claude,
+            id: "old".into(),
+            lane: Lane::Owner,
+            cwd,
+            started_at: t0(),
+            last_used_at: t0(),
+            cost_usd: 0.0,
+            runs: 1,
+            owner_only: false,
+        });
+        let lanes = FakeLanes::default();
+        let handled = run_work(&work, None, &s.deps, &lanes).await.unwrap();
+        assert_eq!(
+            s.harness.requests.borrow()[0].resume.as_deref(),
+            Some("old")
+        );
+        assert_eq!(lanes.contents.borrow().as_slice(), [OwnerContent::Mixed]);
+        assert!(!handled.session.unwrap().owner_only);
     }
 
     #[tokio::test(flavor = "current_thread")]

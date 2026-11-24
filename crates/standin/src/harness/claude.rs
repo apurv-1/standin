@@ -8,8 +8,9 @@
 //!   --json-schema <schema> --max-budget-usd <usd>`, plus `--resume <id>` for a resumed session.
 //!   Sessions persist (no `--no-session-persistence`), because resuming needs them.
 //! - Owner lane adds `--settings <json>` that turns on the sandbox with writes allowed only in the
-//!   cwd, `--permission-mode acceptEdits`, and `--allowedTools` and `--disallowedTools` from the
-//!   grant.
+//!   cwd, denies reads of standin's home and the credential folders to the shell and the file
+//!   tools, and allows edits only inside the cwd. It also adds `--permission-mode acceptEdits`,
+//!   and `--allowedTools` and `--disallowedTools` from the grant.
 //! - Research lane adds `--setting-sources "" --strict-mcp-config --tools ""
 //!   --mcp-config <file> --allowedTools <each bridge tool>`.
 //! - The prompt goes in on stdin, never in argv.
@@ -22,9 +23,9 @@
 //!   `num_turns`, `is_error` and `structured_output`. stdout stops being parsed after
 //!   `MAX_OUTPUT_BYTES`, and only the last `STDERR_TAIL_BYTES` of stderr are kept.
 //! - The init line is checked against the grant before the model gets far. A run whose tools are
-//!   wider than the grant (a write connector that appeared after the startup probe, or anything
-//!   other than the bridge in the research lane) is stopped at once. So is a research run whose
-//!   bridge did not connect, because it could not do any research.
+//!   wider than the grant (a connector tool the owner lane grant does not deny, or anything other
+//!   than the bridge in the research lane) is stopped at once. So is a research run whose bridge
+//!   did not connect, because it could not do any research.
 //! - Timeout or drop of the future: SIGTERM to the group, then SIGKILL after `KILL_GRACE`.
 //! - Failures map to `HarnessError`; a failed run still reports the cost it used.
 //! - A resume of an unknown session maps to `HarnessError::SessionGone`, so the caller starts a
@@ -182,6 +183,10 @@ pub fn build_args(request: &RunRequest) -> Vec<String> {
             allowed_tools,
             disallowed_tools,
             writable_dir,
+            deny_read,
+            shell_deny_read,
+            shell_allow_read,
+            outside_reads,
         } => {
             // Only the owner's own user settings load. Project and local settings come from the
             // checked out repository, which other people write, and could add hooks, allow rules
@@ -189,7 +194,14 @@ pub fn build_args(request: &RunRequest) -> Vec<String> {
             args.push("--setting-sources".into());
             args.push(OWNER_SETTING_SOURCES.into());
             args.push("--settings".into());
-            args.push(sandbox_settings(writable_dir).to_string());
+            let settings = owner_settings(&OwnerSettings {
+                writable_dir,
+                deny_read,
+                shell_deny_read,
+                shell_allow_read,
+                outside_reads: *outside_reads,
+            });
+            args.push(settings.to_string());
             args.push("--permission-mode".into());
             args.push("acceptEdits".into());
             if !allowed_tools.is_empty() {
@@ -252,26 +264,87 @@ fn format_usd(usd: f64) -> String {
     }
 }
 
-/// The `--settings` JSON for the owner lane: sandbox on, writes only inside `writable_dir`.
+/// What the owner lane `--settings` JSON is built from: the fields of `ToolGrant::Owner`.
+pub struct OwnerSettings<'a> {
+    pub writable_dir: &'a Path,
+    pub deny_read: &'a [PathBuf],
+    pub shell_deny_read: &'a [PathBuf],
+    pub shell_allow_read: &'a [PathBuf],
+    pub outside_reads: bool,
+}
+
+/// The `--settings` JSON for the owner lane.
 ///
-/// Claude Code's sandbox lets the shell write only inside the working directory, and the run's
-/// working directory is `writable_dir`. `allowUnsandboxedCommands: false` removes the escape hatch
-/// that would let a command ask to run outside the sandbox. File edits outside the working
-/// directory need a permission prompt, which a headless run cannot show, so they are refused.
-/// `writable_dir` is part of the signature so the settings can name it if the CLI ever needs that.
-pub fn sandbox_settings(writable_dir: &Path) -> serde_json::Value {
-    let _ = writable_dir;
+/// The sandbox wraps the shell: it may write only inside the working directory, which is
+/// `writable_dir`, and `allowUnsandboxedCommands: false` removes the escape hatch that would let
+/// a command ask to run outside the sandbox. `sandbox.filesystem.denyRead` keeps the shell out of
+/// `deny_read` and `shell_deny_read`, and `allowRead` opens `shell_allow_read` again inside them.
+///
+/// Read, Edit and Write run in the CLI itself, outside the sandbox, so permission rules confine
+/// them. `Edit(...)` rules cover every file-writing tool and `Read(...)` rules cover Read, Grep and
+/// Glob. A deny rule beats every allow rule, including one in the owner's own settings, so each
+/// `deny_read` path gets `Read` and `Edit` deny rules. Edits are allowed only inside
+/// `writable_dir`, and `blockWritesOutsideWorkingDirectories` refuses them anywhere else even when
+/// the owner's settings allow a bare `Edit`. Without `outside_reads`, WebFetch and WebSearch are
+/// denied here too.
+pub fn owner_settings(owner: &OwnerSettings<'_>) -> serde_json::Value {
+    let mut deny: Vec<String> = Vec::new();
+    for path in owner.deny_read {
+        let path = rule_path(path);
+        for tool in ["Read", "Edit"] {
+            deny.push(format!("{tool}({path})"));
+            deny.push(format!("{tool}({path}/**)"));
+        }
+    }
+    if !owner.outside_reads {
+        deny.extend(super::WEB_TOOLS.iter().map(|t| (*t).to_owned()));
+    }
+    let sandbox_deny: Vec<String> = owner
+        .deny_read
+        .iter()
+        .chain(owner.shell_deny_read)
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let sandbox_allow: Vec<String> = owner
+        .shell_allow_read
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     serde_json::json!({
         "sandbox": {
             "enabled": true,
             "autoAllowBashIfSandboxed": true,
             "allowUnsandboxedCommands": false,
+            "filesystem": {
+                "denyRead": sandbox_deny,
+                "allowRead": sandbox_allow,
+            },
         },
         "permissions": {
             "defaultMode": "acceptEdits",
             "additionalDirectories": [],
+            "blockWritesOutsideWorkingDirectories": true,
+            "allow": [format!("Edit({}/**)", rule_path(owner.writable_dir))],
+            "deny": deny,
         },
     })
+}
+
+/// A path as a permission rule names it: `//` before an absolute path, `~/` kept as it is.
+/// A rule path that starts with a single `/` would be read relative to the settings file.
+fn rule_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if path.is_absolute() {
+        format!("/{text}")
+    } else {
+        text.into_owned()
+    }
+}
+
+/// True when an owner lane grant must deny this connector tool: every tool that is not a read,
+/// and every tool at all when the run may not read outside the machine.
+pub fn must_deny_connector(tool: &str, outside_reads: bool) -> bool {
+    is_connector_tool(tool) && !(outside_reads && is_read_tool(tool))
 }
 
 /// What the stream told us so far.
@@ -467,27 +540,36 @@ pub fn finish(
     })
 }
 
-/// Checks the tools the CLI announced against the grant. Returns why the run must stop, or `None`.
-pub fn check_init(grant: &ToolGrant, init: &HarnessInit) -> Option<String> {
+/// What the init line means for a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitCheck {
+    /// The tools fit the grant.
+    Fits,
+    /// An owner run lists connector tools its grant does not deny and must not have.
+    DenyAndRetry(Vec<String>),
+    /// The run must stop, for this reason.
+    Refuse(String),
+}
+
+/// Checks the tools the CLI announced against the grant.
+pub fn check_init(grant: &ToolGrant, init: &HarnessInit) -> InitCheck {
     match grant {
         ToolGrant::Owner {
-            disallowed_tools, ..
+            disallowed_tools,
+            outside_reads,
+            ..
         } => {
-            let unexpected: Vec<&str> = init
+            let unexpected: Vec<String> = init
                 .tools
                 .iter()
-                .filter(|tool| is_connector_tool(tool) && !is_read_tool(tool))
+                .filter(|tool| must_deny_connector(tool, *outside_reads))
                 .filter(|tool| !disallowed_tools.contains(tool))
-                .map(String::as_str)
+                .cloned()
                 .collect();
             if unexpected.is_empty() {
-                None
+                InitCheck::Fits
             } else {
-                Some(format!(
-                    "connector tools that write appeared after the startup probe and are not \
-                     denied: {}. Restart standin so the probe sees them.",
-                    unexpected.join(", ")
-                ))
+                InitCheck::DenyAndRetry(unexpected)
             }
         }
         ToolGrant::Research { .. } => {
@@ -501,7 +583,7 @@ pub fn check_init(grant: &ToolGrant, init: &HarnessInit) -> Option<String> {
                 .map(String::as_str)
                 .collect();
             if !unexpected.is_empty() {
-                return Some(format!(
+                return InitCheck::Refuse(format!(
                     "the research lane must only have bridge tools, but the CLI also offered: {}",
                     unexpected.join(", ")
                 ));
@@ -511,7 +593,7 @@ pub fn check_init(grant: &ToolGrant, init: &HarnessInit) -> Option<String> {
                 .iter()
                 .any(|(name, status)| name == SERVER_NAME && status == "connected");
             if connected {
-                None
+                InitCheck::Fits
             } else {
                 let status = init
                     .mcp_servers
@@ -519,7 +601,7 @@ pub fn check_init(grant: &ToolGrant, init: &HarnessInit) -> Option<String> {
                     .find(|(name, _)| name == SERVER_NAME)
                     .map(|(_, status)| status.as_str())
                     .unwrap_or("missing");
-                Some(format!(
+                InitCheck::Refuse(format!(
                     "the standin bridge is not connected ({status}), so the run could not research"
                 ))
             }
@@ -731,6 +813,8 @@ enum Ended {
     TimedOut,
     /// The init line showed tools wider than the grant, or a dead bridge.
     Refused(String),
+    /// The init line showed connector tools an owner run must deny.
+    Deny(Vec<String>),
 }
 
 impl Harness for ClaudeHarness {
@@ -799,106 +883,144 @@ impl Harness for ClaudeHarness {
 
     fn run(&self, request: RunRequest) -> LocalFuture<'_, Result<RunResult, HarnessError>> {
         Box::pin(async move {
-            let args = build_args(&request);
-            let started = Instant::now();
-            let mut guard = self.spawn(&args, &request.cwd)?;
-            let stdin = guard.child.stdin.take();
-            let stdout = guard.child.stdout.take();
-            let stderr = guard.child.stderr.take();
-
-            let state = RefCell::new(StreamState::default());
-            let refusal: RefCell<Option<String>> = RefCell::new(None);
-            let errors = RefCell::new(String::new());
-
-            let ended = {
-                let grant = &request.grant;
-                let out = async {
-                    tokio::join!(
-                        write_stdin(stdin, request.prompt.as_bytes()),
-                        read_lines(stdout, MAX_OUTPUT_BYTES, |line| {
-                            let mut state = state.borrow_mut();
-                            let had_init = state.init.is_some();
-                            feed_line(&mut state, line);
-                            if let (false, Some(init)) = (had_init, &state.init) {
-                                let why = check_init(grant, init);
-                                let stop = why.is_some();
-                                *refusal.borrow_mut() = why;
-                                return !stop;
-                            }
-                            true
-                        }),
-                    )
-                };
-                let err = async {
-                    *errors.borrow_mut() = read_tail(stderr, STDERR_TAIL_BYTES).await;
-                };
-                let waiting = async {
-                    tokio::pin!(out);
-                    tokio::pin!(err);
-                    let mut status: Option<Option<ExitStatus>> = None;
-                    let mut out_done = false;
-                    let mut err_done = false;
-                    loop {
-                        tokio::select! {
-                            done = guard.child.wait(), if status.is_none() => {
-                                status = Some(done.ok());
-                            }
-                            _ = &mut out, if !out_done => out_done = true,
-                            _ = &mut err, if !err_done => err_done = true,
-                        }
-                        if refusal.borrow().is_some() {
-                            return None;
-                        }
-                        if status.is_some() {
-                            break;
-                        }
-                    }
-                    // The leader exited. Give its pipes a moment to close, then stop waiting
-                    // for grandchildren that hold them open.
-                    let drain = async {
-                        if !out_done {
-                            (&mut out).await;
-                        }
-                        if !err_done {
-                            (&mut err).await;
-                        }
-                    };
-                    let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, drain).await;
-                    status
-                };
-                match tokio::time::timeout(request.timeout, waiting).await {
-                    Err(_) => Ended::TimedOut,
-                    Ok(None) => Ended::Refused(refusal.borrow().clone().unwrap_or_default()),
-                    Ok(Some(status)) => Ended::Exited(status),
-                }
-            };
-
-            match ended {
-                Ended::TimedOut => {
-                    guard.stop().await;
-                    Err(HarnessError::Timeout(request.timeout))
-                }
-                Ended::Refused(why) => {
-                    guard.stop().await;
-                    Err(HarnessError::Exit {
-                        code: None,
-                        tail: why,
-                        cost_usd: 0.0,
-                    })
-                }
-                Ended::Exited(status) => {
-                    guard.sweep_leftovers();
-                    let code = status.and_then(|s| s.code());
-                    finish(
-                        &request,
-                        state.into_inner(),
-                        code,
-                        &errors.into_inner(),
-                        started.elapsed(),
-                    )
-                }
+            match self.run_once(&request).await {
+                Attempt::Done(result) => result,
+                Attempt::DenyAndRetry(tools) => Err(HarnessError::Exit {
+                    code: None,
+                    tail: format!(
+                        "connector tools appeared after the startup probe and are not denied: \
+                         {}. Restart standin so the probe sees them.",
+                        tools.join(", ")
+                    ),
+                    cost_usd: 0.0,
+                }),
             }
         })
+    }
+}
+
+/// One start of the CLI for a run.
+enum Attempt {
+    Done(Result<RunResult, HarnessError>),
+    /// The init line listed connector tools the grant must deny.
+    DenyAndRetry(Vec<String>),
+}
+
+impl ClaudeHarness {
+    /// Starts the CLI once and follows the run to its end, or stops it at the init line.
+    async fn run_once(&self, request: &RunRequest) -> Attempt {
+        let args = build_args(request);
+        let started = Instant::now();
+        let mut guard = match self.spawn(&args, &request.cwd) {
+            Ok(guard) => guard,
+            Err(err) => return Attempt::Done(Err(err)),
+        };
+        let stdin = guard.child.stdin.take();
+        let stdout = guard.child.stdout.take();
+        let stderr = guard.child.stderr.take();
+
+        let state = RefCell::new(StreamState::default());
+        let refusal: RefCell<Option<InitCheck>> = RefCell::new(None);
+        let errors = RefCell::new(String::new());
+
+        let ended = {
+            let grant = &request.grant;
+            let out = async {
+                tokio::join!(
+                    write_stdin(stdin, request.prompt.as_bytes()),
+                    read_lines(stdout, MAX_OUTPUT_BYTES, |line| {
+                        let mut state = state.borrow_mut();
+                        let had_init = state.init.is_some();
+                        feed_line(&mut state, line);
+                        if let (false, Some(init)) = (had_init, &state.init) {
+                            let check = check_init(grant, init);
+                            if check == InitCheck::Fits {
+                                return true;
+                            }
+                            *refusal.borrow_mut() = Some(check);
+                            return false;
+                        }
+                        true
+                    }),
+                )
+            };
+            let err = async {
+                *errors.borrow_mut() = read_tail(stderr, STDERR_TAIL_BYTES).await;
+            };
+            let waiting = async {
+                tokio::pin!(out);
+                tokio::pin!(err);
+                let mut status: Option<Option<ExitStatus>> = None;
+                let mut out_done = false;
+                let mut err_done = false;
+                loop {
+                    tokio::select! {
+                        done = guard.child.wait(), if status.is_none() => {
+                            status = Some(done.ok());
+                        }
+                        _ = &mut out, if !out_done => out_done = true,
+                        _ = &mut err, if !err_done => err_done = true,
+                    }
+                    if refusal.borrow().is_some() {
+                        return None;
+                    }
+                    if status.is_some() {
+                        break;
+                    }
+                }
+                // The leader exited. Give its pipes a moment to close, then stop waiting
+                // for grandchildren that hold them open.
+                let drain = async {
+                    if !out_done {
+                        (&mut out).await;
+                    }
+                    if !err_done {
+                        (&mut err).await;
+                    }
+                };
+                let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, drain).await;
+                status
+            };
+            match tokio::time::timeout(request.timeout, waiting).await {
+                Err(_) => Ended::TimedOut,
+                Ok(None) => match refusal.borrow_mut().take() {
+                    Some(InitCheck::DenyAndRetry(tools)) => Ended::Deny(tools),
+                    Some(InitCheck::Refuse(why)) => Ended::Refused(why),
+                    Some(InitCheck::Fits) | None => Ended::Refused(String::new()),
+                },
+                Ok(Some(status)) => Ended::Exited(status),
+            }
+        };
+
+        match ended {
+            Ended::TimedOut => {
+                guard.stop().await;
+                Attempt::Done(Err(HarnessError::Timeout(request.timeout)))
+            }
+            Ended::Refused(why) => {
+                guard.stop().await;
+                Attempt::Done(Err(HarnessError::Exit {
+                    code: None,
+                    tail: why,
+                    cost_usd: 0.0,
+                }))
+            }
+            Ended::Deny(tools) => {
+                guard.stop().await;
+                Attempt::DenyAndRetry(tools)
+            }
+            Ended::Exited(status) => {
+                guard.sweep_leftovers();
+                let code = status.and_then(|s| s.code());
+                Attempt::Done(finish(
+                    request,
+                    state.into_inner(),
+                    code,
+                    &errors.into_inner(),
+                    started.elapsed(),
+                ))
+            }
+        }
     }
 }
 
@@ -938,6 +1060,17 @@ mod tests {
                 allowed_tools: vec!["Bash".into(), "mcp__s__slack_read_thread".into()],
                 disallowed_tools: vec!["mcp__s__slack_send_message".into()],
                 writable_dir: PathBuf::from("/state/runs/r1"),
+                deny_read: vec![
+                    PathBuf::from("/state/.env"),
+                    PathBuf::from("/state/runs/r0"),
+                    PathBuf::from("~/.ssh"),
+                ],
+                shell_deny_read: vec![PathBuf::from("/state")],
+                shell_allow_read: vec![
+                    PathBuf::from("/state/runs/r1"),
+                    PathBuf::from("/state/repos"),
+                ],
+                outside_reads: true,
             },
             budget_usd: 5.0,
             cwd: PathBuf::from("/state/runs/r1"),
@@ -1037,6 +1170,10 @@ mod tests {
             allowed_tools: vec!["Bash".into()],
             disallowed_tools: vec![],
             writable_dir: PathBuf::from("/w"),
+            deny_read: vec![],
+            shell_deny_read: vec![],
+            shell_allow_read: vec![],
+            outside_reads: true,
         };
         let args = build_args(&request);
         assert!(!args.iter().any(|a| a == "--disallowedTools"));
@@ -1053,15 +1190,70 @@ mod tests {
         assert_eq!(format_usd(1e21), "1000000000000000000000");
     }
 
+    fn settings_of(request: &RunRequest) -> serde_json::Value {
+        serde_json::from_str(value_of(&build_args(request), "--settings").unwrap()).unwrap()
+    }
+
+    fn strings(value: &serde_json::Value) -> Vec<&str> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect()
+    }
+
     #[test]
-    fn sandbox_settings_limit_writes_to_the_directory() {
-        let settings = sandbox_settings(Path::new("/state/runs/r1"));
-        assert_eq!(settings["sandbox"]["enabled"], true);
-        assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], true);
-        assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
-        assert_eq!(settings["permissions"]["defaultMode"], "acceptEdits");
-        // No deny rule: a deny would beat any allow and block edits in the run directory too.
-        assert!(settings["permissions"].get("deny").is_none());
+    fn owner_settings_confine_edits_and_deny_secret_reads() {
+        let settings = settings_of(&owner_request());
+        let sandbox = &settings["sandbox"];
+        assert_eq!(sandbox["enabled"], true);
+        assert_eq!(sandbox["autoAllowBashIfSandboxed"], true);
+        assert_eq!(sandbox["allowUnsandboxedCommands"], false);
+        // The shell cannot read the denied paths or the home that holds the run directory,
+        // apart from the run directory and the clones.
+        assert_eq!(
+            strings(&sandbox["filesystem"]["denyRead"]),
+            ["/state/.env", "/state/runs/r0", "~/.ssh", "/state"]
+        );
+        assert_eq!(
+            strings(&sandbox["filesystem"]["allowRead"]),
+            ["/state/runs/r1", "/state/repos"]
+        );
+        let permissions = &settings["permissions"];
+        assert_eq!(permissions["defaultMode"], "acceptEdits");
+        assert_eq!(permissions["blockWritesOutsideWorkingDirectories"], true);
+        // Edits only inside the run directory; no blanket Edit or Write allow.
+        assert_eq!(strings(&permissions["allow"]), ["Edit(//state/runs/r1/**)"]);
+        let deny = strings(&permissions["deny"]);
+        for rule in [
+            "Read(//state/.env)",
+            "Read(//state/.env/**)",
+            "Edit(//state/.env)",
+            "Read(//state/runs/r0/**)",
+            "Read(~/.ssh/**)",
+            "Edit(~/.ssh/**)",
+        ] {
+            assert!(deny.contains(&rule), "{rule} in {deny:?}");
+        }
+        // The run may reach the web, so the web tools are not denied.
+        assert!(!deny.iter().any(|r| r.starts_with("Web")), "{deny:?}");
+        let allowed = value_of(&build_args(&owner_request()), "--allowedTools")
+            .unwrap()
+            .to_owned();
+        assert!(!allowed.split(',').any(|t| t == "Edit" || t == "Write"));
+    }
+
+    #[test]
+    fn owner_settings_deny_the_web_without_outside_reads() {
+        let mut request = owner_request();
+        if let ToolGrant::Owner { outside_reads, .. } = &mut request.grant {
+            *outside_reads = false;
+        }
+        let deny_rules = settings_of(&request)["permissions"]["deny"].clone();
+        let deny = strings(&deny_rules);
+        assert!(deny.contains(&"WebFetch"));
+        assert!(deny.contains(&"WebSearch"));
     }
 
     fn fed(lines: &[&str]) -> StreamState {
@@ -1229,16 +1421,50 @@ mod tests {
                 "Bash",
                 "mcp__s__slack_read_thread",
                 "mcp__s__slack_send_message",
+                "mcp__new__read_page",
             ],
             &[],
         );
-        assert_eq!(check_init(&grant, &ok), None);
+        assert_eq!(check_init(&grant, &ok), InitCheck::Fits);
         let bad = init(&["Bash", "mcp__new__post_message"], &[]);
-        assert!(
-            check_init(&grant, &bad)
-                .unwrap()
-                .contains("mcp__new__post_message")
+        assert_eq!(
+            check_init(&grant, &bad),
+            InitCheck::DenyAndRetry(vec!["mcp__new__post_message".into()])
         );
+    }
+
+    #[test]
+    fn owner_init_without_outside_reads_must_not_bring_any_connector() {
+        let mut grant = owner_request().grant;
+        if let ToolGrant::Owner {
+            outside_reads,
+            disallowed_tools,
+            ..
+        } = &mut grant
+        {
+            *outside_reads = false;
+            disallowed_tools.push("mcp__s__slack_read_thread".into());
+        }
+        let tools = init(
+            &[
+                "Bash",
+                "mcp__s__slack_read_thread",
+                "mcp__s__slack_send_message",
+                "mcp__new__read_page",
+            ],
+            &[],
+        );
+        assert_eq!(
+            check_init(&grant, &tools),
+            InitCheck::DenyAndRetry(vec!["mcp__new__read_page".into()])
+        );
+    }
+
+    fn refusal(check: InitCheck) -> String {
+        match check {
+            InitCheck::Refuse(why) => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1249,23 +1475,19 @@ mod tests {
         tools.extend(RESEARCH_EXTRA_TOOLS);
         assert_eq!(
             check_init(&grant, &init(&tools, &[("standin", "connected")])),
-            None
+            InitCheck::Fits
         );
         assert!(
-            check_init(&grant, &init(&tools, &[("standin", "failed")]))
-                .unwrap()
-                .contains("failed")
+            refusal(check_init(&grant, &init(&tools, &[("standin", "failed")]))).contains("failed")
         );
-        assert!(
-            check_init(&grant, &init(&tools, &[]))
-                .unwrap()
-                .contains("missing")
-        );
+        assert!(refusal(check_init(&grant, &init(&tools, &[]))).contains("missing"));
         tools.push("Bash");
         assert!(
-            check_init(&grant, &init(&tools, &[("standin", "connected")]))
-                .unwrap()
-                .contains("Bash")
+            refusal(check_init(
+                &grant,
+                &init(&tools, &[("standin", "connected")])
+            ))
+            .contains("Bash")
         );
     }
 }

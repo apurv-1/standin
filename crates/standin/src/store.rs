@@ -1378,6 +1378,7 @@ mod tests {
             last_used_at: at(60),
             cost_usd: 0.42,
             runs: 2,
+            owner_only: false,
         }
     }
 

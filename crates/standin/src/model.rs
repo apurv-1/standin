@@ -701,6 +701,12 @@ pub struct SessionRef {
     /// Total cost of all runs in this session.
     pub cost_usd: f64,
     pub runs: u32,
+    /// True while everything the session has seen was written by the owner: owner events only,
+    /// owner context pieces only, and no checked out repository. Only such a session may use web
+    /// and connector reads (`ToolGrant::Owner::outside_reads`). A session stored before this
+    /// field existed reads as false.
+    #[serde(default)]
+    pub owner_only: bool,
 }
 
 impl SessionRef {
@@ -821,6 +827,20 @@ pub enum ToolGrant {
         disallowed_tools: Vec<String>,
         /// The only directory the sandboxed shell and file edits may write to.
         writable_dir: PathBuf,
+        /// Files and folders the run must not read or edit, with any tool. Each becomes a
+        /// sandbox read denial and `Read` and `Edit` deny rules.
+        deny_read: Vec<PathBuf>,
+        /// Folders the shell must not read, apart from `shell_allow_read`. These hold
+        /// `writable_dir`, so a permission deny rule, which no allow rule can lift, cannot cover
+        /// them; `deny_read` lists their other entries for the file tools instead.
+        shell_deny_read: Vec<PathBuf>,
+        /// Paths inside `shell_deny_read` the shell may still read: the working directory and
+        /// the bare clones its worktree needs.
+        shell_allow_read: Vec<PathBuf>,
+        /// True when the run may reach outside the machine to read: WebFetch, WebSearch and
+        /// read-only connector tools. Only for work whose every event and context piece the owner
+        /// wrote.
+        outside_reads: bool,
     },
     /// Research lane: no owner settings, no built-in tools, and only the `mcp-read` bridge.
     Research {
@@ -1507,6 +1527,7 @@ mod tests {
             last_used_at: start,
             cost_usd: 1.0,
             runs: 1,
+            owner_only: true,
         };
         assert!(!session.is_retired(start + chrono::Duration::hours(23), 5.0));
         assert!(session.is_retired(start + chrono::Duration::hours(24), 5.0));
