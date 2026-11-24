@@ -33,6 +33,7 @@ use crate::model::{
     ChangedFile, ConversationKey, Discussion, EventPayload, FailedJob, MrRef, OWNER_RECENT_DMS,
     SlackMessage, TodoTargetType, Trust, WorkItem,
 };
+use crate::slack::{compare_ts, decode_slack_text};
 use crate::traits::{GitlabApi, SlackApi, Store};
 
 use super::{HandlerDeps, HandlerError};
@@ -644,31 +645,6 @@ pub fn cut_back(text: &str, max: usize) -> String {
     let keep = max.saturating_sub(NOTE.len());
     let end = text.char_indices().nth(keep).map_or(text.len(), |(i, _)| i);
     format!("{}{NOTE}", &text[..end])
-}
-
-/// Turns Slack's escaped text back into plain text. A local copy of the rule in
-/// `slack::decode_slack_text`; `&amp;` goes last so "&amp;lt;" stays "&lt;".
-fn decode_slack_text(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
-/// Compares Slack timestamps exactly. A local copy of the rule in `slack::compare_ts`.
-fn compare_ts(a: &str, b: &str) -> std::cmp::Ordering {
-    let split = |ts: &str| {
-        let (whole, frac) = ts.split_once('.').unwrap_or((ts, ""));
-        (
-            whole.trim_start_matches('0').to_owned(),
-            frac.trim_end_matches('0').to_owned(),
-        )
-    };
-    let (aw, af) = split(a);
-    let (bw, bf) = split(b);
-    aw.len()
-        .cmp(&bw.len())
-        .then_with(|| aw.cmp(&bw))
-        .then_with(|| af.cmp(&bf))
 }
 
 /// Wraps untrusted text in a block whose random id the text cannot contain:

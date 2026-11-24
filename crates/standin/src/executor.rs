@@ -31,12 +31,14 @@ use std::rc::Rc;
 
 use uuid::Uuid;
 
+pub use crate::gitlab::neutralize_quick_actions;
 use crate::model::{
     ActionKind, ActionTarget, Approver, AuditEntry, AuditOutcome, ConversationKey, EventPayload,
     MrRef, NoteTarget, Noteable, PolicyDecision, PreparedChange, Proposal, ProposalStatus,
     Timestamp,
 };
 use crate::policy::STANDIN_BRANCH_PREFIX;
+use crate::slack::{compare_ts, escape_mrkdwn};
 use crate::traits::{
     ApiError, Clock, GitlabApi, NewMergeRequest, OutgoingMessage, RepoError, Repos, SlackApi,
     SlackIdentity, Store, StoreError,
@@ -706,68 +708,6 @@ fn valid_ts(ts: &str) -> bool {
 /// The Slack timestamp of a point in time, for comparing with message ts.
 fn slack_ts(at: Timestamp) -> String {
     format!("{}.{:06}", at.timestamp(), at.timestamp_subsec_micros())
-}
-
-/// Compares Slack timestamps exactly, without floats, which cannot hold all 16 digits.
-/// A local copy of the rule in `slack::compare_ts`, so the executor does not depend on its stub.
-fn compare_ts(a: &str, b: &str) -> std::cmp::Ordering {
-    let split = |ts: &str| {
-        let (whole, frac) = ts.split_once('.').unwrap_or((ts, ""));
-        (
-            whole.trim_start_matches('0').to_owned(),
-            frac.trim_end_matches('0').to_owned(),
-        )
-    };
-    let (aw, af) = split(a);
-    let (bw, bf) = split(b);
-    aw.len()
-        .cmp(&bw.len())
-        .then_with(|| aw.cmp(&bw))
-        .then_with(|| af.cmp(&bf))
-}
-
-/// Escapes `&`, `<` and `>`, so a draft cannot produce `<!channel>`, `<@U...>` or disguised links
-/// in the owner's name. A local copy of the rule in `slack::escape_mrkdwn`.
-fn escape_mrkdwn(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Escapes GitLab quick actions ("/merge", "/approve", "/assign @x") at the start of a line, so a
-/// note posts words only. Markdown renders "\/" as a plain slash.
-///
-/// A quick action is a line that starts, after spaces or tabs, with "/" and a word of letters,
-/// digits, "_" or "-", followed by a space, a tab or the end of the line. Paths such as
-/// "/usr/bin" and comments such as "// note" are left alone.
-pub fn neutralize_quick_actions(body: &str) -> String {
-    body.split('\n')
-        .map(|line| {
-            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-            let rest = &line[indent..];
-            let Some(after) = rest.strip_prefix('/') else {
-                return line.to_owned();
-            };
-            let word_len = after
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-                .unwrap_or(after.len());
-            let next = after[word_len..].chars().next();
-            // A carriage return ends the line too, because GitLab reads "\r\n" as a line break.
-            if word_len > 0 && matches!(next, None | Some(' ' | '\t' | '\r')) {
-                format!("{}\\{}", &line[..indent], rest)
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Neutralizes quick actions, trims, and appends `AI_FOOTER` unless it is already the last line.
