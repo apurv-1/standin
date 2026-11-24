@@ -1087,6 +1087,7 @@ pub(crate) mod tests {
             power: PowerConfig::default(),
             style: StyleConfig::default(),
             git: GitConfig::default(),
+            work_dir: None,
         }
     }
 
