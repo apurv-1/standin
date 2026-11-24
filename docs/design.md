@@ -94,6 +94,7 @@ Each conversation keeps one Claude session id in SQLite.
 A later message in the same conversation resumes that session with `claude -p --resume <id>` and sends only the new messages.
 This is verified to work in headless runs.
 A session is retired after 24 hours without activity or when its cost passes `limits.session_usd`.
+A failed run that resumed a session adds its cost to that session, so a session whose runs keep failing is retired instead of resumed again and again.
 The next message then starts a new session with a fresh context pack.
 An owner lane session is also not resumed when the new messages name an MR or project its checkout is not, or when the checked out MR head has moved.
 Such a run starts a new session in a fresh worktree, so a push is never built in the wrong checkout or on a stale base.
@@ -160,7 +161,10 @@ For everyone else's messages.
 - The bridge holds no tokens.
   It forwards each call over a Unix socket to the daemon, which serves it from a fixed table of read-only API calls and records every result in the run's evidence ledger.
 - Bridge tools: `slack_search`, `slack_thread`, `slack_channel_history`, `gitlab_search_mrs`, `gitlab_mr`, `gitlab_mr_discussions`, `gitlab_file`, `gitlab_job_log`.
-- A run that made zero bridge calls when the work needed research fails, and is never reported as "nothing found".
+- A fresh research session that made no successful bridge call when the work needed research fails, and is never reported as "nothing found".
+  A failed call does not count as research.
+  A resumed session is exempt, because it may act on what it read in earlier runs, for example when the owner asks for a shorter reply.
+- Evidence may cite a bridge call by its ledger id, which starts at 1, and only a call of the same run that succeeded can be cited.
 
 The owner can promote research lane work to the owner lane with one reply in the DM, such as "do it".
 A "do it" must name its target.
@@ -218,6 +222,9 @@ The owner's DM also takes commands: `pause`, `resume`, `status`, `budget`, `log`
 
 - Every run has `--max-budget-usd` per lane.
 - `limits.daily_usd` and `limits.runs_per_day` cap the day.
+- Every run that started counts toward the day, including failed follow-ups, runs whose output did not match the schema, and runs killed at their timeout.
+  A run that ended without a result line, such as one killed at its timeout, reports no cost, so it is charged its whole `--max-budget-usd`.
+- The result line is always read, however much a long run printed before it.
 - standin pauses and tells the owner when a cap is reached, and never retries into it.
 - `standin doctor` warns when extra usage is enabled on the Claude account, because a cap in standin cannot see the owner's interactive use.
 

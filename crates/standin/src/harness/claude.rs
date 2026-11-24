@@ -20,8 +20,9 @@
 //!   starts are stopped with it.
 //! - Output is read line by line: the init line, assistant tool uses (recorded as
 //!   `ToolCallRecord`s), and the final `result` line with `session_id`, `total_cost_usd`,
-//!   `num_turns`, `is_error` and `structured_output`. stdout stops being parsed after
-//!   `MAX_OUTPUT_BYTES`, and only the last `STDERR_TAIL_BYTES` of stderr are kept.
+//!   `num_turns`, `is_error` and `structured_output`. A stdout line longer than `MAX_LINE_BYTES` is
+//!   dropped. After `MAX_OUTPUT_BYTES` in total only the result line is still taken, so a long run
+//!   never loses it. Only the last `STDERR_TAIL_BYTES` of stderr are kept.
 //! - The init line is checked against the grant before the model gets far. An owner run whose
 //!   init lists connector tools the grant does not cover (a connector that connected after the
 //!   startup probe) is stopped at once and started again with those tools denied; the harness
@@ -29,7 +30,9 @@
 //!   than the bridge is stopped and fails, and so is one whose bridge did not connect, because it
 //!   could not do any research.
 //! - Timeout or drop of the future: SIGTERM to the group, then SIGKILL after `KILL_GRACE`.
-//! - Failures map to `HarnessError`; a failed run still reports the cost it used.
+//! - Failures map to `HarnessError`; a failed run still reports the cost it used. A run that ended
+//!   without a result line (killed at its timeout, or exited early) reports its whole budget,
+//!   because the real figure is unknown and the daily cap must not undercount.
 //! - A resume of an unknown session maps to `HarnessError::SessionGone`, so the caller starts a
 //!   fresh session with a new context pack.
 
@@ -56,8 +59,11 @@ pub const BIN_ENV: &str = "STANDIN_CLAUDE_BIN";
 /// only, never the project or local settings of a checked out repository.
 pub const OWNER_SETTING_SOURCES: &str = "user";
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
-/// Caps captured output, so a runaway child cannot fill memory.
+/// Caps what the stream state keeps from stdout, so a runaway child cannot fill memory. Past it,
+/// only the result line is still taken.
 pub const MAX_OUTPUT_BYTES: usize = 20 * 1024 * 1024;
+/// The longest stdout line that is parsed. Longer lines are dropped.
+pub const MAX_LINE_BYTES: usize = 20 * 1024 * 1024;
 /// How much of the end of stderr is kept for error messages.
 pub const STDERR_TAIL_BYTES: usize = 16 * 1024;
 /// How long `probe` waits for the init line.
@@ -390,19 +396,26 @@ pub struct StreamState {
     pub session_id: Option<String>,
     /// Tool use ids to their index in `tool_calls`, to mark failed calls from tool results.
     pub tool_use_ids: HashMap<String, usize>,
+    /// Bytes of stdout fed so far. Past `MAX_OUTPUT_BYTES` only the result line is taken.
+    pub bytes: usize,
 }
 
 /// Feeds one stdout line into the state. Lines that are not JSON are ignored.
 pub fn feed_line(state: &mut StreamState, line: &str) {
+    state.bytes = state.bytes.saturating_add(line.len() + 1);
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
         return;
     };
+    let kind = value.get("type").and_then(|t| t.as_str());
+    if state.bytes > MAX_OUTPUT_BYTES && kind != Some("result") {
+        return;
+    }
     if state.session_id.is_none()
         && let Some(id) = value.get("session_id").and_then(|v| v.as_str())
     {
         state.session_id = Some(id.to_owned());
     }
-    match value.get("type").and_then(|t| t.as_str()) {
+    match kind {
         Some("system") => {
             if state.init.is_none() {
                 state.init = init_from_value(&value);
@@ -531,22 +544,25 @@ pub fn finish(
     }
 
     if result.is_null() {
-        return Err(HarnessError::Output(
-            "the CLI exited without a result line".into(),
-        ));
+        // The run ended without saying what it spent, so charge its whole budget.
+        return Err(HarnessError::Output {
+            detail: "the CLI exited without a result line".into(),
+            cost_usd: request.budget_usd,
+        });
     }
     let output = match result.get("structured_output") {
         Some(output) if output.is_object() => output.clone(),
         Some(serde_json::Value::Null) | None => {
-            return Err(HarnessError::Output(format!(
-                "no structured output: {}",
-                tail(result_text)
-            )));
+            return Err(HarnessError::Output {
+                detail: format!("no structured output: {}", tail(result_text)),
+                cost_usd,
+            });
         }
         Some(_) => {
-            return Err(HarnessError::Output(
-                "structured output is not a JSON object".into(),
-            ));
+            return Err(HarnessError::Output {
+                detail: "structured output is not a JSON object".into(),
+                cost_usd,
+            });
         }
     };
     let session_id = result
@@ -555,7 +571,10 @@ pub fn finish(
         .map(str::to_owned)
         .or(state.session_id)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| HarnessError::Output("the result has no session id".into()))?;
+        .ok_or_else(|| HarnessError::Output {
+            detail: "the result has no session id".into(),
+            cost_usd,
+        })?;
     let num_turns = result
         .get("num_turns")
         .and_then(|n| n.as_u64())
@@ -570,6 +589,22 @@ pub fn finish(
         num_turns,
         tool_calls: state.tool_calls,
     })
+}
+
+/// The error for a run killed at its timeout. A killed run rarely printed its result line, so the
+/// cost is the run's whole budget unless that line came, which keeps the daily cap conservative.
+pub fn timed_out(request: &RunRequest, state: &StreamState) -> HarnessError {
+    let reported = state
+        .result
+        .as_ref()
+        .and_then(|r| r.get("total_cost_usd"))
+        .and_then(|c| c.as_f64())
+        .filter(|c| c.is_finite() && *c >= 0.0);
+    HarnessError::Timeout {
+        after: request.timeout,
+        cost_usd: reported.unwrap_or(request.budget_usd),
+        session_id: state.session_id.clone(),
+    }
 }
 
 /// What the init line means for a run.
@@ -761,38 +796,27 @@ async fn write_stdin(stdin: Option<ChildStdin>, prompt: &[u8]) {
     }
 }
 
-/// Reads stdout line by line into `on_line` until EOF, or until `on_line` returns false. Bytes past
-/// `max_bytes` in total, or a line longer than that, are read and dropped so the child never
-/// blocks on a full pipe.
+/// Reads stdout line by line into `on_line` until EOF, or until `on_line` returns false. A line
+/// longer than `max_line` is read and dropped, so the child never blocks on a full pipe, and the
+/// lines after it are still read. There is no cap on the total: the final result line must always
+/// be read, however much the run printed before it. `feed_line` bounds what the state keeps.
 async fn read_lines<R: AsyncRead + Unpin>(
     reader: Option<R>,
-    max_bytes: usize,
+    max_line: usize,
     mut on_line: impl FnMut(&str) -> bool,
 ) {
     let Some(mut reader) = reader else {
         return;
     };
-    let mut total = 0usize;
     let mut line: Vec<u8> = Vec::new();
     let mut overlong = false;
-    let mut listening = true;
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let n = match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        if !listening {
-            continue;
-        }
         for &byte in &chunk[..n] {
-            total += 1;
-            if total > max_bytes {
-                // Past the cap: keep draining the pipe, but parse nothing more.
-                listening = false;
-                line.clear();
-                break;
-            }
             if byte == b'\n' {
                 if !overlong && !on_line(&String::from_utf8_lossy(&line)) {
                     return;
@@ -800,7 +824,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
                 line.clear();
                 overlong = false;
             } else if !overlong {
-                if line.len() >= max_bytes {
+                if line.len() >= max_line {
                     overlong = true;
                     line.clear();
                 } else {
@@ -809,7 +833,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
             }
         }
     }
-    if listening && !overlong && !line.is_empty() {
+    if !overlong && !line.is_empty() {
         on_line(&String::from_utf8_lossy(&line));
     }
 }
@@ -869,7 +893,7 @@ impl Harness for ClaudeHarness {
                 let out = async {
                     tokio::join!(
                         write_stdin(stdin, b"Reply with OK."),
-                        read_lines(stdout, MAX_OUTPUT_BYTES, |line| {
+                        read_lines(stdout, MAX_LINE_BYTES, |line| {
                             let parsed = super::tools::parse_init_line(line);
                             let found = parsed.is_some();
                             if found {
@@ -905,7 +929,11 @@ impl Harness for ClaudeHarness {
                 return Ok(init);
             }
             if !finished {
-                return Err(HarnessError::Timeout(PROBE_TIMEOUT));
+                return Err(HarnessError::Timeout {
+                    after: PROBE_TIMEOUT,
+                    cost_usd: 0.0,
+                    session_id: None,
+                });
             }
             Err(HarnessError::Spawn(format!(
                 "the CLI printed no init line: {}",
@@ -977,7 +1005,7 @@ impl ClaudeHarness {
             let out = async {
                 tokio::join!(
                     write_stdin(stdin, request.prompt.as_bytes()),
-                    read_lines(stdout, MAX_OUTPUT_BYTES, |line| {
+                    read_lines(stdout, MAX_LINE_BYTES, |line| {
                         let mut state = state.borrow_mut();
                         let had_init = state.init.is_some();
                         feed_line(&mut state, line);
@@ -1044,7 +1072,7 @@ impl ClaudeHarness {
         match ended {
             Ended::TimedOut => {
                 guard.stop().await;
-                Attempt::Done(Err(HarnessError::Timeout(request.timeout)))
+                Attempt::Done(Err(timed_out(request, &state.into_inner())))
             }
             Ended::Refused(why) => {
                 guard.stop().await;
@@ -1426,7 +1454,10 @@ mod tests {
         for lines in cases {
             let err =
                 finish(&owner_request(), fed(&lines), Some(0), "", Duration::ZERO).unwrap_err();
-            assert!(matches!(err, HarnessError::Output(_)), "{lines:?}: {err:?}");
+            assert!(
+                matches!(err, HarnessError::Output { .. }),
+                "{lines:?}: {err:?}"
+            );
         }
     }
 
@@ -1728,7 +1759,12 @@ echo '{RESULT_LINE}'"#
             .run(request_in(&fake, owner_request()))
             .await
             .unwrap_err();
-        assert!(matches!(err, HarnessError::Output(_)), "{err:?}");
+        // No result line, so the cost is unknown and the whole budget counts.
+        let budget = owner_request().budget_usd;
+        assert!(
+            matches!(&err, HarnessError::Output { cost_usd, .. } if *cost_usd == budget),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1755,9 +1791,15 @@ sleep 60"#,
             timeout: Duration::from_millis(800),
             ..request_in(&fake, owner_request())
         };
+        let budget = request.budget_usd;
         let started = Instant::now();
         let err = fake.harness.run(request).await.unwrap_err();
-        assert!(matches!(err, HarnessError::Timeout(_)), "{err:?}");
+        // No result line came, so the whole budget counts toward the day.
+        assert!(
+            matches!(&err, HarnessError::Timeout { cost_usd, .. } if *cost_usd == budget),
+            "{err:?}"
+        );
+        assert!(budget > 0.0);
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(gone(&fake.read("pid")).await, "the child must be gone");
         assert!(
@@ -1778,7 +1820,7 @@ while :; do sleep 1; done"#,
             ..request_in(&fake, owner_request())
         };
         let err = fake.harness.run(request).await.unwrap_err();
-        assert!(matches!(err, HarnessError::Timeout(_)));
+        assert!(matches!(err, HarnessError::Timeout { .. }));
         assert!(gone(&fake.read("pid")).await);
     }
 
@@ -1978,7 +2020,7 @@ sleep 60"#
     }
 
     #[tokio::test]
-    async fn read_lines_caps_output_and_keeps_draining() {
+    async fn read_lines_drops_long_lines_and_keeps_reading() {
         let input = b"one\ntwo-is-too-long\nthree\nfour\n".as_slice();
         let mut seen = Vec::new();
         read_lines(Some(input), 8, |line| {
@@ -1986,8 +2028,8 @@ sleep 60"#
             true
         })
         .await;
-        // "two-is-too-long" is over the cap and dropped; after 8 bytes in total nothing is parsed.
-        assert_eq!(seen, ["one"]);
+        // "two-is-too-long" is over the cap and dropped; the lines after it are still read.
+        assert_eq!(seen, ["one", "three", "four"]);
 
         let mut seen = Vec::new();
         read_lines(Some(b"a\nb\nc".as_slice()), 1024, |line| {
@@ -1996,6 +2038,48 @@ sleep 60"#
         })
         .await;
         assert_eq!(seen, ["a", "b"]);
+    }
+
+    #[test]
+    fn the_result_line_is_taken_after_the_output_cap() {
+        let mut state = StreamState::default();
+        feed_line(&mut state, INIT_LINE);
+        // A long run: tool output well past the cap in total.
+        let tool = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Read","input":{{"pad":"{}"}}}}]}}}}"#,
+            "x".repeat(1024 * 1024)
+        );
+        for _ in 0..(MAX_OUTPUT_BYTES / (1024 * 1024) + 2) {
+            feed_line(&mut state, &tool);
+        }
+        let kept = state.tool_calls.len();
+        assert!(kept <= MAX_OUTPUT_BYTES / (1024 * 1024), "{kept}");
+        feed_line(&mut state, RESULT_LINE);
+        let done = finish(&owner_request(), state, Some(0), "", Duration::ZERO).unwrap();
+        assert_eq!(done.cost_usd, 0.25);
+        assert_eq!(done.session_id, "s1");
+    }
+
+    #[tokio::test]
+    async fn a_long_run_still_returns_its_result() {
+        // About 24 MB of tool output before the result line, more than MAX_OUTPUT_BYTES.
+        let fake = fake(&format!(
+            r#"echo '{INIT_LINE}'
+pad=$(head -c 1048576 /dev/zero | tr '\0' 'x')
+i=0
+while [ $i -lt 24 ]; do
+  printf '{{"type":"user","message":{{"content":[{{"type":"tool_result","content":"%s"}}]}}}}\n' "$pad"
+  i=$((i+1))
+done
+echo '{RESULT_LINE}'"#
+        ));
+        let done = fake
+            .harness
+            .run(request_in(&fake, owner_request()))
+            .await
+            .unwrap();
+        assert_eq!(done.cost_usd, 0.25);
+        assert_eq!(done.session_id, "s1");
     }
 
     #[tokio::test]

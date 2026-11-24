@@ -99,9 +99,15 @@ pub enum HarnessError {
     /// The CLI could not be started.
     #[error("could not start the agent CLI: {0}")]
     Spawn(String),
-    /// The run hit its timeout and was killed.
-    #[error("run timed out after {0:?}")]
-    Timeout(Duration),
+    /// The run hit its timeout and was killed. A killed run prints no result line, so `cost_usd`
+    /// is the run's budget, a conservative figure for the daily cap, unless a result line came.
+    /// `session_id` is the session the stream reported before the kill, when it reported one.
+    #[error("run timed out after {after:?}")]
+    Timeout {
+        after: Duration,
+        cost_usd: f64,
+        session_id: Option<String>,
+    },
     /// The daemon is stopping and killed the run.
     #[error("run aborted: standin is stopping")]
     Aborted,
@@ -117,8 +123,9 @@ pub enum HarnessError {
         cost_usd: f64,
     },
     /// The run finished without structured output, or with output that does not match the schema.
-    #[error("run returned no valid structured output: {0}")]
-    Output(String),
+    /// `cost_usd` is what the result line reported, or the run's budget when no result line came.
+    #[error("run returned no valid structured output: {detail}")]
+    Output { detail: String, cost_usd: f64 },
     /// `--resume` named a session the CLI no longer has. Start a new session.
     #[error("session {0} cannot be resumed")]
     SessionGone(String),
@@ -128,9 +135,10 @@ impl HarnessError {
     /// Cost the failed run still used, for the daily cap.
     pub fn cost_usd(&self) -> f64 {
         match self {
-            HarnessError::Budget { cost_usd, .. } | HarnessError::Exit { cost_usd, .. } => {
-                *cost_usd
-            }
+            HarnessError::Budget { cost_usd, .. }
+            | HarnessError::Exit { cost_usd, .. }
+            | HarnessError::Timeout { cost_usd, .. }
+            | HarnessError::Output { cost_usd, .. } => *cost_usd,
             _ => 0.0,
         }
     }

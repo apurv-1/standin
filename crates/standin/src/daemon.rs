@@ -1314,27 +1314,7 @@ impl Daemon {
         let key = &item.conversation.key;
         let ids: Vec<RowId> = item.events.iter().map(|e| e.id).collect();
         let now = self.now();
-        let cost = match &err {
-            HandlerError::Harness(err) => err.cost_usd(),
-            _ => 0.0,
-        };
-        match &err {
-            HandlerError::NoResearch { run } => self.record_run(run),
-            HandlerError::Harness(harness_err) => self.record_run(&RunRecord {
-                run_id: uuid::Uuid::new_v4(),
-                conversation: key.clone(),
-                lane: handlers::choose_lane(item),
-                model: String::new(),
-                session_id: None,
-                started_at: now,
-                finished_at: now,
-                cost_usd: cost,
-                ok: false,
-                error: Some(cut(&harness_err.to_string(), MAX_ERROR_CHARS)),
-                bridge_calls: 0,
-            }),
-            _ => {}
-        }
+        // The handler already recorded the cost of a run that started and failed.
         let attempts = item.events.iter().map(|e| e.attempts).max().unwrap_or(0);
         if err.is_transient() && attempts + 1 < MAX_TRIES {
             tracing::warn!(conversation = %key, error = %err, "work failed, will retry");

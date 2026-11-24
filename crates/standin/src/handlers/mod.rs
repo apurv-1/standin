@@ -15,8 +15,11 @@
 //!    empty run directory; research lane gets an empty run directory, a run token from
 //!    `ReadTable::open_run`, and an MCP config file.
 //! 5. Run the harness. On `HarnessError::SessionGone`, retry once as a new session.
-//! 6. Close the read ledger. A research lane run that returned any proposal other than `dm_owner`
-//!    with zero bridge calls fails; it is never reported as "nothing found".
+//! 6. Close the read ledger. A fresh research session that returned any proposal other than
+//!    `dm_owner` without one successful bridge call fails; it is never reported as "nothing
+//!    found". A resumed session is exempt, because it may act on what earlier runs read.
+//!    A run that started and failed is recorded here with its cost, for the daily caps, and adds
+//!    that cost to the session it resumed.
 //! 7. Parse `RunOutput`, clean model text (em dash to "-", length caps), reject proposals aimed
 //!    at places the run did not read (unknown threads, MRs or discussions, malformed ids, empty
 //!    text), prepare commits for push and MR proposals with `Repos::commit_all`, and apply
@@ -29,6 +32,8 @@ pub mod prompts;
 #[cfg(test)]
 pub(crate) mod testkit;
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -64,6 +69,8 @@ const MAX_QUESTION: usize = 500;
 const MAX_EVIDENCE: usize = 20;
 const MAX_CLAIM: usize = 300;
 const MAX_PROPOSALS: usize = 20;
+/// The error text kept on a failed run's record.
+const MAX_RUN_ERROR: usize = 500;
 const MAX_COMMIT_MESSAGE: usize = 2000;
 const MAX_TITLE: usize = 200;
 const MAX_DESCRIPTION: usize = 4000;
@@ -101,7 +108,7 @@ pub struct Handled {
 
 #[derive(Debug, thiserror::Error)]
 pub enum HandlerError {
-    /// The run made no bridge calls when the work needed research.
+    /// A fresh research session made no successful bridge call when the work needed research.
     #[error("research run made no reads")]
     NoResearch { run: Box<RunRecord> },
     #[error(transparent)]
@@ -123,7 +130,7 @@ impl HandlerError {
     pub fn is_transient(&self) -> bool {
         match self {
             HandlerError::Api(err) => err.is_transient(),
-            HandlerError::Harness(HarnessError::Timeout(_) | HarnessError::Spawn(_)) => true,
+            HandlerError::Harness(HarnessError::Timeout { .. } | HarnessError::Spawn(_)) => true,
             _ => false,
         }
     }
@@ -368,6 +375,8 @@ async fn run_work(
     mark_used(&cwd);
 
     let token = (lane == Lane::Research).then(|| deps.reads.open_run(run_id));
+    // The model of the last harness run started, for the run record of a failed run.
+    let model_used = RefCell::new(String::new());
     let outcome = async {
         let setup_for = |content: OwnerContent| -> Result<LaneSetup, HandlerError> {
             Ok(match &token {
@@ -398,6 +407,7 @@ async fn run_work(
         };
         let mut content = owner_content(work, pack.as_ref(), session.as_ref(), workspace.is_some());
         let mut setup = setup_for(content)?;
+        model_used.replace(setup.model.model.clone());
         let request =
             |setup: &LaneSetup, prompt: String, resume: Option<String>| crate::model::RunRequest {
                 run_id,
@@ -427,6 +437,7 @@ async fn run_work(
                 content = owner_content(work, Some(&built), None, workspace.is_some());
                 pack = Some(built);
                 setup = setup_for(content)?;
+                model_used.replace(setup.model.model.clone());
                 deps.harness.run(request(&setup, prompt, None)).await?
             }
             other => other?,
@@ -436,15 +447,49 @@ async fn run_work(
     .await;
 
     // The ledger closes whatever happened, so later calls with the token fail.
-    let bridge_calls = match &token {
-        Some(_) => deps.reads.close_run(run_id).len() as u32,
-        None => 0,
+    let ledger = match &token {
+        Some(_) => deps.reads.close_run(run_id),
+        None => Vec::new(),
     };
+    let bridge_calls = ledger.len() as u32;
+    // Only reads that returned something count as research, and only they can be cited.
+    let good_reads: BTreeSet<u32> = ledger
+        .iter()
+        .filter(|call| call.ok)
+        .map(|call| call.call_id)
+        .collect();
     let (setup, pack, result, content) = match outcome {
         Ok(done) => done,
         Err(err) => {
             if fresh_worktree && let Some(ws) = &workspace {
                 remove_quietly(deps.repos.as_ref(), &ws.dir).await;
+            }
+            // A harness run that started and failed still spent money: it counts toward the
+            // daily caps and toward the session it resumed.
+            if let HandlerError::Harness(harness_err) = &err {
+                let finished = deps.clock.now();
+                let session_id = match harness_err {
+                    HarnessError::Timeout { session_id, .. } => session_id.clone(),
+                    _ => None,
+                };
+                charge_failed_run(
+                    deps,
+                    work,
+                    session.as_ref(),
+                    &RunRecord {
+                        run_id,
+                        conversation: work.conversation.key.clone(),
+                        lane,
+                        model: model_used.into_inner(),
+                        session_id,
+                        started_at: now,
+                        finished_at: finished,
+                        cost_usd: harness_err.cost_usd(),
+                        ok: false,
+                        error: Some(clean_text(&harness_err.to_string(), MAX_RUN_ERROR)),
+                        bridge_calls,
+                    },
+                );
             }
             return Err(err);
         }
@@ -483,13 +528,18 @@ async fn run_work(
             if fresh_worktree && let Some(ws) = &workspace {
                 remove_quietly(deps.repos.as_ref(), &ws.dir).await;
             }
-            return Err(HandlerError::Output(format!(
-                "does not match the schema: {err}"
-            )));
+            let why = format!("does not match the schema: {err}");
+            run.ok = false;
+            run.error = Some(clean_text(&format!("model output: {why}"), MAX_RUN_ERROR));
+            charge_failed_run(deps, work, session.as_ref(), &run);
+            return Err(HandlerError::Output(why));
         }
     };
+    // A fresh research session must have read something before it acts. A resumed one may act
+    // on what it read in earlier runs, for example when the owner asks for a shorter reply.
     if lane == Lane::Research
-        && bridge_calls == 0
+        && session.is_none()
+        && good_reads.is_empty()
         && output
             .proposals
             .iter()
@@ -497,6 +547,7 @@ async fn run_work(
     {
         run.ok = false;
         run.error = Some("research run made no reads".into());
+        charge_failed_run(deps, work, None, &run);
         return Err(HandlerError::NoResearch { run: Box::new(run) });
     }
 
@@ -516,7 +567,7 @@ async fn run_work(
             dropped.push(format!("proposals after the first {MAX_PROPOSALS}"));
             break;
         }
-        let mut draft = clean_draft(raw, bridge_calls, lane);
+        let mut draft = clean_draft(raw, &good_reads, lane);
         if let Err(reason) = validate_draft(&draft, lane, &targets, config) {
             dropped.push(format!("{}: {reason}", action_name(draft.action)));
             continue;
@@ -771,8 +822,36 @@ fn action_name(action: ActionKind) -> String {
         .unwrap_or_else(|| format!("{action:?}"))
 }
 
+/// Records a run that started and failed, so its cost counts toward the daily caps. When it resumed
+/// a session, the cost also counts toward that session, so `limits.session_usd` retires a session
+/// whose runs keep failing instead of resuming it again and again.
+fn charge_failed_run(
+    deps: &HandlerDeps,
+    work: &WorkItem,
+    resumed: Option<&SessionRef>,
+    run: &RunRecord,
+) {
+    if let Err(err) = deps.store.record_run(run) {
+        tracing::error!(error = %err, "could not record a failed run");
+    }
+    let Some(resumed) = resumed else {
+        return;
+    };
+    let charged = SessionRef {
+        cost_usd: resumed.cost_usd + run.cost_usd,
+        runs: resumed.runs + 1,
+        ..resumed.clone()
+    };
+    if let Err(err) = deps
+        .store
+        .set_session(&work.conversation.key, Some(&charged))
+    {
+        tracing::error!(error = %err, "could not charge the session for a failed run");
+    }
+}
+
 /// Caps and cleans every model-written field. Never fails; validation comes after.
-fn clean_draft(mut draft: ProposalDraft, bridge_calls: u32, lane: Lane) -> ProposalDraft {
+fn clean_draft(mut draft: ProposalDraft, good_reads: &BTreeSet<u32>, lane: Lane) -> ProposalDraft {
     let text_cap = match draft.action {
         ActionKind::GitlabNote => MAX_GITLAB_TEXT,
         _ => MAX_SLACK_TEXT,
@@ -803,10 +882,10 @@ fn clean_draft(mut draft: ProposalDraft, bridge_calls: u32, lane: Lane) -> Propo
                     .url
                     .map(|u| u.trim().to_owned())
                     .filter(|u| u.starts_with("https://") && !u.contains(char::is_whitespace)),
-                // A call id is only kept when the ledger has that call.
+                // A call id is only kept when this run's ledger has that call and it succeeded.
                 call_id: e
                     .call_id
-                    .filter(|id| lane == Lane::Research && *id < bridge_calls),
+                    .filter(|id| lane == Lane::Research && good_reads.contains(id)),
             })
         })
         .take(MAX_EVIDENCE)
@@ -1398,7 +1477,7 @@ pub(crate) mod tests {
             "change": null,
             "confidence": 0.95,
             "questions": [],
-            "evidence": [{"claim": "asked \u{2014} in thread", "url": "https://acme.slack.com/x", "call_id": 0}],
+            "evidence": [{"claim": "asked \u{2014} in thread", "url": "https://acme.slack.com/x", "call_id": 1}],
             "ask_owner": false
         })
     }
@@ -1499,7 +1578,7 @@ pub(crate) mod tests {
         let reply = &handled.proposals[0];
         assert_eq!(reply.draft.text.as_deref(), Some("Looking - now"));
         assert_eq!(reply.draft.evidence[0].claim, "asked - in thread");
-        assert_eq!(reply.draft.evidence[0].call_id, Some(0));
+        assert_eq!(reply.draft.evidence[0].call_id, Some(1));
         assert_eq!(reply.decision, PolicyDecision::Ask);
         assert_eq!(reply.requested_by.id, "UBOB");
         assert_eq!(reply.trust, Trust::Other);
@@ -1531,6 +1610,8 @@ pub(crate) mod tests {
         };
         assert!(!run.ok);
         assert_eq!(run.bridge_calls, 0);
+        // The failed run still counts toward the daily caps.
+        assert_eq!(s.store.runs.borrow().as_slice(), [*run]);
 
         let s = setup(
             vec![Ok(output(vec![proposal_json(
@@ -1546,6 +1627,149 @@ pub(crate) mod tests {
         assert_eq!(handled.proposals.len(), 1);
         // A call id the ledger does not have is dropped from the evidence.
         assert_eq!(handled.proposals[0].draft.evidence[0].call_id, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_reads_are_not_research_and_cannot_be_cited() {
+        // Every read failed, for example on a missing Slack scope: the run read nothing.
+        let s = setup(
+            vec![Ok(output(vec![proposal_json(
+                "slack_reply",
+                slack_target(),
+                Some("nothing found"),
+            )]))],
+            None,
+        );
+        s.reads.calls.set(0);
+        s.reads.failed.set(3);
+        let err = run_work(&mention_work(), None, &s.deps, &FakeLanes::default())
+            .await
+            .unwrap_err();
+        let HandlerError::NoResearch { run } = err else {
+            panic!("{err}");
+        };
+        assert_eq!(run.bridge_calls, 3);
+
+        // One good read (call 1) and one failed one (call 2): only the good one can be cited.
+        let mut cited = proposal_json("slack_reply", slack_target(), Some("found it"));
+        cited["evidence"] = serde_json::json!([
+            {"claim": "the good read", "url": null, "call_id": 1},
+            {"claim": "the failed read", "url": null, "call_id": 2},
+            {"claim": "no such read", "url": null, "call_id": 0},
+        ]);
+        let s = setup(vec![Ok(output(vec![cited]))], None);
+        s.reads.calls.set(1);
+        s.reads.failed.set(1);
+        let handled = run_work(&mention_work(), None, &s.deps, &FakeLanes::default())
+            .await
+            .unwrap();
+        let ids: Vec<_> = handled.proposals[0]
+            .draft
+            .evidence
+            .iter()
+            .map(|e| e.call_id)
+            .collect();
+        assert_eq!(ids, [Some(1), None, None]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resumed_research_session_may_revise_without_new_reads() {
+        let s = setup(
+            vec![Ok(output(vec![proposal_json(
+                "slack_reply",
+                slack_target(),
+                Some("shorter"),
+            )]))],
+            None,
+        );
+        s.reads.calls.set(0);
+        let mut work = mention_work();
+        let cwd = s.deps.paths.runs_dir.join("old");
+        std::fs::create_dir_all(&cwd).unwrap();
+        work.conversation.session = Some(SessionRef {
+            harness: HarnessKind::Claude,
+            id: "old".into(),
+            lane: Lane::Research,
+            cwd,
+            started_at: t0() - chrono::Duration::hours(1),
+            last_used_at: t0(),
+            cost_usd: 1.0,
+            runs: 1,
+            owner_only: false,
+        });
+        let handled = run_work(
+            &work,
+            Some("make it shorter"),
+            &s.deps,
+            &FakeLanes::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.harness.requests.borrow()[0].resume.as_deref(),
+            Some("old")
+        );
+        assert_eq!(handled.proposals.len(), 1);
+        assert_eq!(handled.proposals[0].draft.text.as_deref(), Some("shorter"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_run_counts_toward_the_day_and_its_session() {
+        let budget = HarnessError::Budget {
+            budget_usd: 1.0,
+            cost_usd: 1.2,
+        };
+        let s = setup(vec![Err(budget)], None);
+        let mut work = mention_work();
+        let cwd = s.deps.paths.runs_dir.join("old");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let resumed = SessionRef {
+            harness: HarnessKind::Claude,
+            id: "old".into(),
+            lane: Lane::Research,
+            cwd,
+            started_at: t0() - chrono::Duration::hours(1),
+            last_used_at: t0(),
+            cost_usd: 1.0,
+            runs: 2,
+            owner_only: false,
+        };
+        work.conversation.session = Some(resumed.clone());
+        let err = run_work(&work, Some("again"), &s.deps, &FakeLanes::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HandlerError::Harness(HarnessError::Budget { .. })
+        ));
+        {
+            let runs = s.store.runs.borrow();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].cost_usd, 1.2);
+            assert!(!runs[0].ok);
+            assert_eq!(runs[0].lane, Lane::Research);
+            // The session carries the failed run's cost, so session_usd can retire it.
+            let sessions = s.store.sessions.borrow();
+            let (key, Some(charged)) = &sessions[0] else {
+                panic!("the session was cleared");
+            };
+            assert_eq!(key, &work.conversation.key);
+            assert!((charged.cost_usd - 2.2).abs() < 1e-9);
+            assert_eq!(charged.runs, 3);
+            assert_eq!(charged.id, resumed.id);
+        }
+
+        // A run whose output does not match the schema was still billed.
+        let s = setup(vec![Ok(serde_json::json!({"summary": 3}))], None);
+        s.reads.calls.set(1);
+        let err = run_work(&mention_work(), None, &s.deps, &FakeLanes::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HandlerError::Output(_)), "{err}");
+        let runs = s.store.runs.borrow();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].cost_usd, 0.25);
+        assert!(s.store.sessions.borrow().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2308,7 +2532,11 @@ pub(crate) mod tests {
         assert!(s.harness.requests.borrow().is_empty());
 
         let s = setup(
-            vec![Err(HarnessError::Timeout(Duration::from_secs(1)))],
+            vec![Err(HarnessError::Timeout {
+                after: Duration::from_secs(1),
+                cost_usd: 0.0,
+                session_id: None,
+            })],
             None,
         );
         let err = run_work(&mention_work(), None, &s.deps, &FakeLanes::default())
@@ -2406,7 +2634,7 @@ pub(crate) mod tests {
             .collect();
         raw.evidence[0].url = Some("javascript:alert(1)".into());
         raw.evidence[0].call_id = Some(5);
-        let draft = clean_draft(raw, 10, Lane::Owner);
+        let draft = clean_draft(raw, &(1..=10).collect(), Lane::Owner);
         assert_eq!(draft.confidence, 0.0);
         assert_eq!(draft.questions.len(), MAX_QUESTIONS);
         assert_eq!(draft.evidence[0].url, None);

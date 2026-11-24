@@ -520,6 +520,8 @@ pub struct FakeStore {
     pub cache: RefCell<BTreeMap<String, (String, String)>>,
     pub events: RefCell<Vec<Event>>,
     pub pending: RefCell<Vec<Proposal>>,
+    pub runs: RefCell<Vec<RunRecord>>,
+    pub sessions: RefCell<Vec<(ConversationKey, Option<SessionRef>)>>,
 }
 
 fn not_faked<T>(what: &str) -> Result<T, StoreError> {
@@ -595,10 +597,13 @@ impl Store for FakeStore {
     }
     fn set_session(
         &self,
-        _key: &ConversationKey,
-        _session: Option<&SessionRef>,
+        key: &ConversationKey,
+        session: Option<&SessionRef>,
     ) -> Result<(), StoreError> {
-        not_faked("set_session")
+        self.sessions
+            .borrow_mut()
+            .push((key.clone(), session.cloned()));
+        Ok(())
     }
     fn promote(&self, _event: NewEvent, _due_at: Timestamp) -> Result<Option<Event>, StoreError> {
         not_faked("promote")
@@ -662,8 +667,9 @@ impl Store for FakeStore {
             .insert(key.into(), (version.into(), value.into()));
         Ok(())
     }
-    fn record_run(&self, _run: &RunRecord) -> Result<(), StoreError> {
-        not_faked("record_run")
+    fn record_run(&self, run: &RunRecord) -> Result<(), StoreError> {
+        self.runs.borrow_mut().push(run.clone());
+        Ok(())
     }
     fn usage_since(&self, _since: Timestamp) -> Result<Usage, StoreError> {
         not_faked("usage_since")
@@ -718,7 +724,10 @@ impl Harness for FakeHarness {
         let resumed = request.resume.clone();
         self.requests.borrow_mut().push(request);
         let next = if self.results.borrow().is_empty() {
-            Err(HarnessError::Output("no answer queued".into()))
+            Err(HarnessError::Output {
+                detail: "no answer queued".into(),
+                cost_usd: 0.0,
+            })
         } else {
             self.results.borrow_mut().remove(0)
         };
@@ -734,10 +743,12 @@ impl Harness for FakeHarness {
     }
 }
 
-/// Hands out a fixed token and returns a ledger with `calls` entries when closed.
+/// Hands out a fixed token and returns a ledger when closed: `calls` successful calls with ids
+/// from 1, as the real table numbers them, then `failed` calls that returned an error.
 #[derive(Default)]
 pub struct FakeReads {
     pub calls: Cell<u32>,
+    pub failed: Cell<u32>,
     pub opened: RefCell<Vec<Uuid>>,
     pub closed: RefCell<Vec<Uuid>>,
 }
@@ -750,7 +761,8 @@ impl ReadTable for FakeReads {
 
     fn close_run(&self, run_id: Uuid) -> Vec<ReadCall> {
         self.closed.borrow_mut().push(run_id);
-        (0..self.calls.get())
+        let ok = self.calls.get();
+        (1..=ok + self.failed.get())
             .map(|call_id| ReadCall {
                 call_id,
                 run_id,
@@ -758,8 +770,8 @@ impl ReadTable for FakeReads {
                     query: "x".into(),
                     count: None,
                 },
-                ok: true,
-                error: None,
+                ok: call_id <= ok,
+                error: (call_id > ok).then(|| "missing_scope".into()),
                 bytes: 10,
                 urls: vec![],
                 at: t0(),
