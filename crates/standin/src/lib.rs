@@ -17,5 +17,12 @@
 //!
 //! Every module codes against `model` and `traits` only, never against another module's internals.
 
+pub mod bridge;
+pub mod config;
+pub mod gitlab;
+pub mod harness;
 pub mod model;
+pub mod secrets;
+pub mod slack;
+pub mod store;
 pub mod traits;
