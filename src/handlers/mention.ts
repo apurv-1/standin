@@ -1,5 +1,5 @@
 import type { Handler } from '../types.ts';
-import { asRecord, booleanField, clean, promptRules, stringField, untrusted } from './index.ts';
+import { asRecord, booleanField, clean, ownerStyle, promptRules, stringField, untrusted } from './index.ts';
 
 function replySchema(): object {
   return {
@@ -24,7 +24,7 @@ function replyRules(): string {
     '- The reply must sound like the owner writing to a colleague: short, direct, no greeting, no filler, no sign-off.',
     '- Never promise work, dates, or decisions that the context does not already support. Never invent facts.',
     '- When the honest answer needs something only the owner knows, the reply says what is known and nothing more, and "why" tells the owner exactly what is missing.',
-    '- "why" is read only by the owner. Keep it to one or two sentences.',
+    '- "why" is read only by the owner. One or two short lines.',
   ].join('\n');
 }
 
@@ -54,6 +54,7 @@ export const handleGitlabMention: Handler<'gitlab_mention'> = async (event, deps
     '',
     replyRules(),
     '',
+    ownerStyle('"why"'),
     promptRules(),
   ].join('\n');
 
@@ -119,6 +120,7 @@ export const handleSlackMention: Handler<'slack_mention'> = async (event, deps) 
     '- Write plain text, not Markdown headings or tables. *bold*, _italic_ and `code` work.',
     '- Angle bracket syntax such as <@U123>, <!channel> or <url|label> is posted as literal text, so write names as plain words and URLs bare.',
     '',
+    ownerStyle('"why"'),
     promptRules(),
   ].join('\n');
 

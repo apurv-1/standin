@@ -33,6 +33,18 @@ export function untrusted(label: string, text: string): string {
   return `<untrusted id="${id}" label="${label}">\n${text}\n</untrusted id="${id}">`;
 }
 
+/**
+ * How text read only by the owner is written. The owner asked for terse "caveman" answers by default.
+ * `fields` names the schema fields this applies to in the calling prompt.
+ */
+export function ownerStyle(fields: string): string {
+  return [
+    `Style for ${fields}, which only the owner reads: caveman. Terse fragments. Drop articles, filler, pleasantries, hedging, and restating the question.`,
+    'Keep every fact, name, number, id, branch, link, and code term exactly. Lists as short "-" lines. Say what is unknown and what to check in as few words as that takes.',
+    'This style is only for the owner. A message, reply, comment, or MR text that other people will read is written in normal, complete sentences.',
+  ].join('\n');
+}
+
 /** The rules every prompt ends with. */
 export function promptRules(): string {
   return [

@@ -272,6 +272,8 @@ test('review: prompts fence the diff as untrusted data and forbid the em dash', 
     assert.match(prompt, /Never write the em dash/);
     assert.match(prompt, /only through the structured output schema/);
     assert.ok(!prompt.includes('\u2014'));
+    // Review findings go to GitLab for other people, so they are never written in the owner's terse style.
+    assert.doesNotMatch(prompt, /caveman/);
   }
 });
 
@@ -508,6 +510,8 @@ test('slack mention: tells the agent about group mentions only when groups are c
   const prompt = grouped.requests[0]?.prompt ?? '';
   assert.match(prompt, /user group the owner belongs to \(<@S0UI>\)/);
   assert.match(prompt, /Announcements, FYIs, cc lists/);
+  assert.match(prompt, /Style for "why", which only the owner reads: caveman/);
+  assert.match(prompt, /written in normal, complete sentences/);
 });
 
 test('mention: malformed agent output is rejected', async () => {

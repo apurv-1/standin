@@ -1,5 +1,5 @@
 import type { Deps, FailedJob, FeedbackThread, MrRef, ProposalDraft, StandinEvent } from '../types.ts';
-import { arrayField, asRecord, booleanField, clean, promptRules, stringField, subjectOf, untrusted } from './index.ts';
+import { arrayField, asRecord, booleanField, clean, ownerStyle, promptRules, stringField, subjectOf, untrusted } from './index.ts';
 
 type FixEvent = Extract<StandinEvent, { kind: 'mr_feedback' | 'mr_pipeline_failed' }>;
 
@@ -78,6 +78,7 @@ function fixPrompt(mr: MrRef, sha: string, task: string): string {
     '- "commitMessage": one first line with a conventional prefix (fix:, chore:, refactor:, docs:, or test:) and a short lowercase summary. No ticket ids. No trailers such as Signed-off-by or Co-authored-by. An optional body may follow after a blank line.',
     '- When you changed nothing, set "changed" to false and leave "commitMessage" empty.',
     '',
+    ownerStyle('"summary"'),
     promptRules(),
   ].join('\n');
 }

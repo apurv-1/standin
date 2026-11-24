@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { withoutQuickActions } from '../executor.ts';
 import type { Deps, Handler, ProposalDraft, SlackLinkedThread, SlackThreadMessage } from '../types.ts';
 import { SUBJECT_LINE, isProtectedPath, parseCommitMessage } from './fix.ts';
-import { asRecord, booleanField, clean, promptRules, stringField, untrusted } from './index.ts';
+import { asRecord, booleanField, clean, ownerStyle, promptRules, stringField, untrusted } from './index.ts';
 
 const run = promisify(execFile);
 
@@ -181,13 +181,14 @@ function planPrompt(instruction: string, repos: string[], context: InstructionCo
     '  - Otherwise write it short and direct, in the first person, as the owner writing to a colleague: no greeting, no filler, no sign-off. Say only what the instruction says. Add no promise, date, or fact that the instruction did not make.',
     '  - Write plain text, not Markdown headings or tables. *bold*, _italic_ and `code` work. Angle bracket syntax such as <@U123> or <url|label> is posted as literal text, so write names as plain words and URLs bare.',
     '- "open_mr": the owner wants a merge request opened in one of the listed repositories. Put that repository name in "repo", spelled exactly as listed. When the owner asks for a code change, put the whole change in "task" and leave "existingBranch" empty. When the owner asks for a merge request for a branch that already exists, put the branch name in "existingBranch" and leave "task" empty.',
-    '- "reply": everything else. That covers a question, a request to explain, summarize, or suggest something, an instruction that is unclear, one that needs a repository that is not listed, and one that asks for more than one action. Put a direct answer for the owner in "reply".',
+    '- "reply": everything else. That covers a question, a request to explain, summarize, or suggest something, an instruction that is unclear, one that needs a repository that is not listed, and one that asks for more than one action. Put a direct answer for the owner in "reply". A draft reply you offer inside it is quoted as normal sentences, because other people will read it.',
     '  - Answer from the linked threads and the earlier messages above. For example, say what a linked message asks of the owner, who is waiting on what, and what the owner could reply. Offer a draft reply the owner can approve by saying "reply in the thread".',
     '  - You can read nothing else: no GitLab, no code, no web, and no other Slack messages. When the answer needs something you cannot see, say exactly what to check and where.',
     '  - Never claim that something was done.',
     'Leave every field that the chosen action does not use as an empty string.',
     '',
     trustNote(),
+    ownerStyle('"reply"'),
     promptRules(),
   ].join('\n');
 }
@@ -350,6 +351,7 @@ function editPrompt(task: string, instruction: string, projectPath: string, bran
     '- When the task cannot be done here, or is unclear, change nothing: set "changed" to false, leave the other text fields empty, and explain in "summary".',
     '',
     trustNote(),
+    ownerStyle('"summary"'),
     promptRules(),
   ].join('\n');
 }
