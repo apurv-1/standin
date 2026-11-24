@@ -160,11 +160,7 @@ impl Secrets {
 #[derive(Debug, thiserror::Error)]
 pub enum SecretsError {
     /// Required secrets that no source had.
-    #[error(
-        "missing secrets: {}; store them with `standin install` (macOS Keychain, service \
-         \"standin\") or put them in the .env file in the standin home",
-        .0.join(", ")
-    )]
+    #[error("missing secrets: {}; {}", .0.join(", "), store_hint(.0))]
     Missing(Vec<&'static str>),
     /// A value does not have the expected shape. The second field says what was expected.
     #[error("{0} does not look right: {1}")]
@@ -422,10 +418,7 @@ pub fn load(sources: &[&dyn SecretSource]) -> Result<Secrets, SecretsError> {
     if !missing.is_empty() {
         problems.insert(
             0,
-            format!(
-                "missing: {}; store them with `standin install` or in the .env file",
-                missing.join(", ")
-            ),
+            format!("missing: {}; {}", missing.join(", "), store_hint(&missing)),
         );
     }
     if !problems.is_empty() {
@@ -455,6 +448,26 @@ pub fn load(sources: &[&dyn SecretSource]) -> Result<Secrets, SecretsError> {
     }
 }
 
+/// How to store the secrets named by their `.env` keys: the Keychain command from the README for
+/// each, then the `.env` fallback.
+fn store_hint(env_keys: &[&str]) -> String {
+    let commands: Vec<String> = SecretName::ALL
+        .iter()
+        .filter(|name| env_keys.contains(&name.env_key()))
+        .map(|name| {
+            format!(
+                "`security add-generic-password -s {KEYCHAIN_SERVICE} -a {} -w`",
+                name.keychain_account()
+            )
+        })
+        .collect();
+    format!(
+        "store each in the macOS Keychain with {} in Terminal, or put them in the .env file in \
+         the standin home",
+        commands.join(" and ")
+    )
+}
+
 /// Loads secrets the way the daemon does: the Keychain first, then `.env` in the home directory.
 pub fn load_default(env_file: &Path) -> Result<Secrets, SecretsError> {
     let keychain = KeychainSource;
@@ -462,7 +475,7 @@ pub fn load_default(env_file: &Path) -> Result<Secrets, SecretsError> {
     load(&[&keychain, &env])
 }
 
-/// Stores a secret in the Keychain, for `standin install`. macOS only.
+/// Stores a secret in the Keychain. macOS only.
 /// The value is checked first, so a pasted value with the wrong prefix is never stored.
 pub fn store_in_keychain(name: SecretName, value: &Secret) -> Result<(), SecretsError> {
     check(name, value)?;
@@ -634,6 +647,18 @@ EMPTY=
     }
 
     #[test]
+    fn a_missing_secret_names_the_keychain_command_that_stores_it() {
+        let empty = MapSource::new(&[]);
+        let text = load(&[&empty]).unwrap_err().to_string();
+        for account in ["slack-bot-token", "slack-app-token", "slack-user-token"] {
+            let command = format!("`security add-generic-password -s standin -a {account} -w`");
+            assert!(text.contains(&command), "{text}");
+        }
+        assert!(!text.contains("gitlab-token"), "{text}");
+        assert!(!text.contains("standin install"), "{text}");
+    }
+
+    #[test]
     fn malformed_and_missing_are_reported_together_without_values() {
         let source = MapSource::new(&[
             (SecretName::SlackBotToken, "xoxp-wrong-kind"),
@@ -648,7 +673,9 @@ EMPTY=
         assert_eq!(
             lines,
             &[
-                "missing: SLACK_APP_TOKEN; store them with `standin install` or in the .env file",
+                "missing: SLACK_APP_TOKEN; store each in the macOS Keychain with `security \
+                 add-generic-password -s standin -a slack-app-token -w` in Terminal, or put them \
+                 in the .env file in the standin home",
                 "SLACK_BOT_TOKEN does not look right: expected a value that starts with xoxb- and has no spaces",
                 "GITLAB_TOKEN does not look right: expected a non-empty value without spaces",
             ]
