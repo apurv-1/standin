@@ -90,6 +90,8 @@ pub fn slack_message(
 pub struct FakeSlack {
     pub calls: RefCell<Vec<String>>,
     pub posts: RefCell<Vec<(SlackIdentity, OutgoingMessage)>>,
+    /// Message edits, as the message and the blocks it was given.
+    pub updates: RefCell<Vec<(MessageRef, Option<serde_json::Value>)>>,
     pub threads: RefCell<HashMap<(String, String), Vec<SlackMessage>>>,
     pub history: RefCell<HashMap<String, Vec<SlackMessage>>>,
     pub fail_posts: Cell<bool>,
@@ -145,11 +147,14 @@ impl SlackApi for FakeSlack {
 
     fn update_message<'a>(
         &'a self,
-        _at: &'a MessageRef,
+        at: &'a MessageRef,
         _text: &'a str,
-        _blocks: Option<&'a serde_json::Value>,
+        blocks: Option<&'a serde_json::Value>,
     ) -> LocalFuture<'a, Result<(), ApiError>> {
-        ready(Err(ApiError::NotFound("not faked".into())))
+        self.updates
+            .borrow_mut()
+            .push((at.clone(), blocks.cloned()));
+        ready(Ok(()))
     }
 
     fn open_view<'a>(

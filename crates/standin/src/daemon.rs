@@ -1578,7 +1578,13 @@ impl Daemon {
                     .proposals_with_status(status)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|p| &p.conversation == key && p.draft.action != ActionKind::DmOwner),
+                    // An answer posted straight to the DM never had a card. One that waited for
+                    // a tap did, and its outcome must replace the buttons.
+                    .filter(|p| {
+                        &p.conversation == key
+                            && !(p.draft.action == ActionKind::DmOwner
+                                && p.decision == PolicyDecision::Auto)
+                    }),
             );
         }
         all.into_iter().max_by_key(|p| p.id)
@@ -1984,6 +1990,7 @@ mod tests {
         daemon: Rc<Daemon>,
         store: Rc<crate::store::SqliteStore>,
         harness: Rc<FakeHarness>,
+        slack: Rc<FakeSlack>,
         _stop: watch::Sender<bool>,
     }
 
@@ -2002,11 +2009,12 @@ mod tests {
             outputs.into_iter().map(Ok).collect(),
         ));
         let (stop, shutdown) = watch::channel(false);
+        let slack = Rc::new(FakeSlack::default());
         let parts = Parts {
             config: Rc::new(config),
             paths: Rc::new(paths),
             store: store.clone(),
-            slack: Rc::new(FakeSlack::default()),
+            slack: slack.clone(),
             gitlab: None,
             harness: harness.clone(),
             repos: Rc::new(FakeRepos::default()),
@@ -2031,6 +2039,7 @@ mod tests {
             daemon,
             store,
             harness,
+            slack,
             _stop: stop,
         }
     }
@@ -2069,6 +2078,62 @@ mod tests {
                 "ask_owner": false
             }]
         })
+    }
+
+    /// Every tap on a card ends with the card redrawn without buttons, also for an answer in the
+    /// owner's DM that policy sent as a card.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejecting_a_dm_answer_card_removes_its_buttons() {
+        let rig = rig(1, vec![]);
+        let event = rig
+            .store
+            .insert_event(owner_event("1700000500.000100"), EventStatus::Done, t0())
+            .unwrap()
+            .unwrap();
+        let draft: ProposalDraft =
+            serde_json::from_value(answer()["proposals"][0].clone()).unwrap();
+        let proposal = rig
+            .store
+            .insert_proposal(NewProposal {
+                conversation: dm_key(),
+                run_id: uuid::Uuid::new_v4(),
+                event_ids: vec![event.id],
+                lane: Lane::Owner,
+                requested_by: crate::handlers::testkit::actor("UOWNER"),
+                trust: Trust::Owner,
+                draft,
+                prepared: None,
+                decision: PolicyDecision::Ask,
+                reason: "test".into(),
+                version: 1,
+                expires_at: t0() + chrono::Duration::hours(24),
+            })
+            .unwrap();
+        let card = MessageRef {
+            channel: "DBOT".into(),
+            ts: "1700000600.000100".into(),
+        };
+        rig.store.set_card(&dm_key(), &card).unwrap();
+
+        rig.daemon
+            .on_action(CardAction {
+                button: CardButton::Reject,
+                proposal_id: proposal.id,
+                version: 1,
+                user_id: "UOWNER".into(),
+                team_id: "T1".into(),
+                channel: "DBOT".into(),
+                message_ts: card.ts.clone(),
+                trigger_id: "trigger".into(),
+            })
+            .await;
+
+        let updates = rig.slack.updates.borrow();
+        let (at, blocks) = updates.last().expect("the card was redrawn");
+        assert_eq!(at, &card);
+        let blocks = blocks.as_ref().unwrap().to_string();
+        assert!(!blocks.contains("\"actions\""), "{blocks}");
+        assert!(blocks.contains("Rejected"), "{blocks}");
     }
 
     #[tokio::test(flavor = "current_thread")]
