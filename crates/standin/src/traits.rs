@@ -230,7 +230,16 @@ pub trait Store {
 
     /// At startup: every `Processing` event and `Running` conversation left by a crash goes back
     /// to `New` and `Waiting`. Returns how many conversations were recovered.
+    ///
+    /// An event that already has proposals was past its run, so some actions may have gone out.
+    /// It is marked `Failed` with `store::INTERRUPTED` instead, so nothing is repeated.
     fn recover_interrupted(&self, now: Timestamp) -> Result<u64, StoreError>;
+
+    /// Call before `recover_interrupted`: the conversations whose interrupted events already have
+    /// proposals, which recovery fails instead of requeueing, so the daemon can tell the owner.
+    fn interrupted_with_proposals(&self) -> Result<Vec<ConversationKey>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// The latest events of a conversation, newest last, at most `limit`.
     fn recent_events(
@@ -247,7 +256,9 @@ pub trait Store {
     /// or starts a new one after `DM_SPLIT_AFTER`.
     fn latest_owner_dm(&self, channel: &str) -> Result<Option<Conversation>, StoreError>;
 
-    /// Stores the session to resume next time, or clears it with `None`.
+    /// Stores the session to resume next time, or clears it with `None`. Does nothing when the
+    /// session's lane differs from the conversation's lane (a research run that finished after a
+    /// promotion) or when the conversation does not exist.
     fn set_session(
         &self,
         key: &ConversationKey,
@@ -263,6 +274,9 @@ pub trait Store {
 
     // Proposals
 
+    /// Stores a proposal. A new `Pending` proposal supersedes the `Pending` proposals of other
+    /// runs in the same conversation (status `Superseded`, result `store::SUPERSEDED`), which keeps
+    /// one live card per conversation.
     fn insert_proposal(&self, proposal: NewProposal) -> Result<Proposal, StoreError>;
 
     fn proposal(&self, id: RowId) -> Result<Option<Proposal>, StoreError>;

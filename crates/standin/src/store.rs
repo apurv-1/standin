@@ -799,6 +799,25 @@ impl Store for SqliteStore {
         Ok(recovered as u64)
     }
 
+    fn interrupted_with_proposals(&self) -> Result<Vec<ConversationKey>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT e.conversation FROM events e
+             WHERE e.status = 'processing'
+               AND EXISTS (SELECT 1 FROM proposal_events pe WHERE pe.event_id = e.id)
+             ORDER BY e.conversation",
+        )?;
+        let keys = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        keys.into_iter()
+            .map(|key| {
+                key.parse().map_err(|err: crate::model::ParseKeyError| {
+                    StoreError::Corrupt(err.to_string())
+                })
+            })
+            .collect()
+    }
+
     fn recent_events(
         &self,
         conversation: &ConversationKey,
@@ -1831,7 +1850,12 @@ mod tests {
         // Thread 3 had a new event arrive during its run.
         let c2 = add(&store, event("c2", thread("3.0"), Trust::Other, 5), 999);
 
+        assert_eq!(
+            store.interrupted_with_proposals().unwrap(),
+            vec![thread("2.0")]
+        );
         assert_eq!(store.recover_interrupted(at(50)).unwrap(), 2);
+        assert!(store.interrupted_with_proposals().unwrap().is_empty());
 
         let a_now = &store.recent_events(&thread("1.0"), 1).unwrap()[0];
         assert_eq!(
