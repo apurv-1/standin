@@ -3,7 +3,7 @@
 //! Owner: the store engineer.
 //! Implements `traits::Store` with `SqliteStore`.
 //!
-//! Tables (schema version 1, created by `migrate`):
+//! Tables (schema version 2, created by `migrate`):
 //! - `conversations`: one row per `ConversationKey`, with lane, top trust, promoted flag, state,
 //!   `due_at`, the session as JSON, the card ref, and times. Work waits here, not in memory.
 //! - `events`: one row per `EventKey` (unique), with kind, conversation, trust, sender and payload
@@ -16,9 +16,14 @@
 //! - `runs`: one `RunRecord` per Claude run, for the daily caps.
 //! - `audit`: append-only. No UPDATE or DELETE statement ever touches it, and two triggers reject
 //!   any that tries.
+//! - `pruned_event_keys` (version 2): the key of every event `prune_before` deleted. GitLab lists
+//!   a pending todo or a failed pipeline on every poll, and only its event key says it was seen,
+//!   so the key outlives the event. Never pruned.
 //!
 //! `prune_before` deletes idle conversations, with their events and proposals, and runs and cache
-//! entries, once they are older than `limits.retention_days`. The audit table is kept forever.
+//! entries, once standin has received nothing for them for `limits.retention_days`. An event's
+//! own time can be far older than when standin received it, as for the first poll's baseline,
+//! so the receive time decides. The audit table is kept forever.
 //!
 //! Rules ported from v1 `src/store.ts`:
 //! - Times are stored as RFC 3339 UTC text with nine fraction digits. Every stored time has the
@@ -56,7 +61,7 @@ use crate::model::*;
 use crate::traits::{Store, StoreError};
 
 /// The schema version `migrate` brings a database to.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// How long a statement waits for another connection's lock before it fails.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,7 +74,7 @@ pub const SUPERSEDED: &str = "replaced by a newer version";
 
 /// One entry per schema version. Entry `n` upgrades a database from version `n` to `n + 1`.
 /// Never edit an entry that has shipped; add a new one.
-const MIGRATIONS: &[&str] = &[SCHEMA_V1];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE conversations (
@@ -175,6 +180,12 @@ CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
 BEGIN SELECT RAISE(ABORT, 'the audit table is append-only'); END;
 CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
 BEGIN SELECT RAISE(ABORT, 'the audit table is append-only'); END;
+"#;
+
+const SCHEMA_V2: &str = r#"
+CREATE TABLE pruned_event_keys (
+  key TEXT PRIMARY KEY
+) WITHOUT ROWID;
 "#;
 
 const EVENT_COLS: &str = "id, key, conversation, trust, sender, payload, occurred_at, received_at, status, attempts, error";
@@ -1159,7 +1170,9 @@ impl Store for SqliteStore {
         let keys: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT key FROM conversations c
-                 WHERE c.state = 'idle' AND c.last_event_at < ?1
+                 WHERE c.state = 'idle' AND c.created_at < ?1
+                   AND NOT EXISTS (SELECT 1 FROM events e
+                                   WHERE e.conversation = c.key AND e.received_at >= ?1)
                    AND NOT EXISTS (SELECT 1 FROM events e
                                    WHERE e.conversation = c.key
                                      AND e.status IN ('new', 'processing'))
@@ -1172,6 +1185,11 @@ impl Store for SqliteStore {
         };
         // Children first, because foreign keys are on.
         for key in &keys {
+            tx.execute(
+                "INSERT OR IGNORE INTO pruned_event_keys (key)
+                 SELECT key FROM events WHERE conversation = ?1",
+                [key],
+            )?;
             tx.execute(
                 "DELETE FROM proposal_events WHERE proposal_id IN
                    (SELECT id FROM proposals WHERE conversation = ?1)
@@ -1274,7 +1292,12 @@ impl SqliteStore {
 
     fn has_event_in(&self, conn: &Connection, key: &EventKey) -> Result<bool, StoreError> {
         Ok(conn
-            .query_row("SELECT 1 FROM events WHERE key = ?1", [&key.0], |_| Ok(()))
+            .query_row(
+                "SELECT 1 FROM events WHERE key = ?1
+                 UNION ALL SELECT 1 FROM pruned_event_keys WHERE key = ?1",
+                [&key.0],
+                |_| Ok(()),
+            )
             .optional()?
             .is_some())
     }
@@ -2826,6 +2849,12 @@ mod tests {
         add(&store, event("waiting", mr(), Trust::Other, 10), 10);
         // Recent.
         skip(&store, event("new", thread("3.0"), Trust::Other, 500), 500);
+        // Written long ago but only received now, like a todo in the first GitLab poll.
+        let baseline = NewEvent {
+            received_at: at(500),
+            ..event("baseline", thread("4.0"), Trust::Other, 10)
+        };
+        skip(&store, baseline, 500);
         store.record_run(&run(0.5, 100)).unwrap();
         store.record_run(&run(0.25, 1000)).unwrap();
         store.append_audit(&audit("kept", 10)).unwrap();
@@ -2833,12 +2862,25 @@ mod tests {
         assert_eq!(store.prune_before(at(200)).unwrap(), 1);
 
         assert!(store.conversation(&thread("1.0")).unwrap().is_none());
-        assert!(!store.has_event(&EventKey("old".into())).unwrap());
         assert!(store.proposal(rejected.id).unwrap().is_none());
         assert!(store.conversation(&thread("2.0")).unwrap().is_some());
         assert!(store.proposal(pending.id).unwrap().is_some());
         assert!(store.conversation(&mr()).unwrap().is_some());
         assert!(store.conversation(&thread("3.0")).unwrap().is_some());
+        assert!(store.conversation(&thread("4.0")).unwrap().is_some());
+        // GitLab lists the same pending todo again: its key is still known, so it stays handled.
+        assert!(store.has_event(&EventKey("old".into())).unwrap());
+        assert!(
+            store
+                .insert_event(
+                    event("old", thread("1.0"), Trust::Other, 10),
+                    EventStatus::New,
+                    at(900)
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.conversation(&thread("1.0")).unwrap().is_none());
         let usage = store.usage_since(at(0)).unwrap();
         assert_eq!((usage.runs, usage.cost_usd), (1, 0.25));
         assert_eq!(store.recent_audit(10).unwrap().len(), 1);

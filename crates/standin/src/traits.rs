@@ -376,10 +376,11 @@ pub trait Store {
 
     // Retention
 
-    /// Deletes what is older than `cutoff`: idle conversations whose last event came before it,
+    /// Deletes what is older than `cutoff`: idle conversations that received no event since it,
     /// with their events and proposals, and runs and cache entries from before it. A conversation
-    /// with work waiting or a card still open is kept. The audit table is never touched. Returns
-    /// how many conversations were deleted.
+    /// with work waiting or a card still open is kept. The keys of deleted events are kept, so
+    /// `insert_event` still refuses them. The audit table is never touched. Returns how many
+    /// conversations were deleted.
     fn prune_before(&self, cutoff: Timestamp) -> Result<u64, StoreError>;
 }
 

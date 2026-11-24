@@ -112,7 +112,9 @@ Work that finds its conversation busy with a follow-up is put back for half a mi
 Everything else waits in SQLite, not in memory.
 Every run marks its working directory as used, and hourly cleanup removes only directories unused for 48 hours, so a live session never loses its directory.
 The same hourly cleanup removes Claude's transcript folders in `~/.claude/projects` for run and worktree directories that are gone, once those folders are also 48 hours old.
-It also deletes idle conversations, with their events and proposals, and run records once they are older than `limits.retention_days`, which defaults to 30.
+It also deletes idle conversations, with their events and proposals, once standin has received nothing for them for `limits.retention_days`, which defaults to 30, and run records of the same age.
+The receive time decides, because the first GitLab poll stores old todos with their old dates.
+The key of every deleted event is kept, because GitLab lists a pending todo or a failed pipeline on every poll and only the key marks it as seen.
 The audit table is never pruned.
 
 ## Context pack
