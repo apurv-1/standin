@@ -11,18 +11,25 @@ pub mod client;
 pub mod http;
 pub mod intake;
 
-/// True when a project path is inside the configured prefixes. An empty prefix list allows every
-/// project. A prefix matches whole path segments: "group/" matches "group/repo" but "gro" does not.
+/// True when a project path is inside `gitlab.projects`. An empty prefix list allows every
+/// project.
+///
+/// This is the one allowlist check: the intake, the handlers and the bridge all call it.
+/// A prefix matches whole path segments, so "group" and "group/" match "group/repo" and
+/// "group/sub/repo" but not "groupie/repo", and "group/sub" does not match "group/subother".
+/// GitLab paths are case-insensitive, so the comparison is too, and leading or trailing slashes
+/// are ignored. A prefix that is empty after trimming matches nothing.
 pub fn project_allowed(path: &str, prefixes: &[String]) -> bool {
     if prefixes.is_empty() {
         return true;
     }
+    let path = path.trim_matches('/').to_lowercase();
     prefixes.iter().any(|prefix| {
-        let prefix = prefix.trim_end_matches('/');
-        path == prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
+        let prefix = prefix.trim_matches('/').to_lowercase();
+        !prefix.is_empty()
+            && path
+                .strip_prefix(&prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     })
 }
 
@@ -118,6 +125,14 @@ mod tests {
         assert!(project_allowed("group/sub/repo", &prefixes));
         assert!(!project_allowed("groupie/repo", &prefixes));
         assert!(project_allowed("anything", &[]));
+        let prefixes = vec!["group/sub".to_owned(), "acme".to_owned()];
+        assert!(project_allowed("group/sub", &prefixes));
+        assert!(project_allowed("Group/Sub/repo", &prefixes));
+        assert!(!project_allowed("group/subother/repo", &prefixes));
+        assert!(project_allowed("acme/tool", &prefixes));
+        assert!(!project_allowed("acme-contractors/tool", &prefixes));
+        assert!(!project_allowed("acmeevil/x", &prefixes));
+        assert!(!project_allowed("group/repo", &["/".to_owned()]));
     }
 
     #[test]

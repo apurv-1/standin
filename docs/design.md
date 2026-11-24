@@ -61,6 +61,9 @@ GitLab can only push to a public URL, which a laptop does not have, so standin p
   Discussions and pipelines are fetched only for those.
 - The first poll records everything that already exists as skipped, so standin never works through an old backlog.
 
+When `gitlab.projects` is set, one check decides which projects standin may touch, and the intake, the context reads, the workspace, proposal validation and the bridge all use it.
+A prefix matches whole path segments, ignoring case, so `group/sub` covers `group/sub/repo` but not `group/subother`.
+
 ### Later sources
 
 Jira and Confluence come later through the same intake interface.

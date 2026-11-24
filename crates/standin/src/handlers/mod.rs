@@ -57,7 +57,8 @@ use crate::traits::{
     Store, StoreError,
 };
 
-use context::{ContextPack, KnownTargets, project_allowed};
+use crate::gitlab::project_allowed;
+use context::{ContextPack, KnownTargets};
 
 /// Length caps for model text, from v1.
 pub const MAX_SLACK_TEXT: usize = 4000;
@@ -2620,6 +2621,42 @@ pub(crate) mod tests {
         let mut forged = owner_dm_work("x");
         forged.events[0].trust = Trust::Other;
         assert_eq!(choose_lane(&forged), Lane::Research);
+    }
+
+    #[test]
+    fn owner_drafts_stay_inside_whole_project_segments() {
+        let mut config = config();
+        config.gitlab.projects = vec!["acme".into(), "group/sub".into()];
+        let note = |project: &str| ProposalDraft {
+            action: ActionKind::GitlabNote,
+            target: ActionTarget::GitlabIssue {
+                project: project.into(),
+                iid: 1,
+                discussion_id: None,
+            },
+            text: Some("hi".into()),
+            change: None,
+            confidence: 0.9,
+            questions: Vec::new(),
+            evidence: Vec::new(),
+            ask_owner: false,
+        };
+        let check = |project: &str| {
+            validate_draft(
+                &note(project),
+                Lane::Owner,
+                &KnownTargets::default(),
+                &config,
+            )
+        };
+        assert_eq!(check("acme/tool"), Ok(()));
+        assert_eq!(check("group/sub/repo"), Ok(()));
+        for outside in ["acme-contractors/tool", "acmeevil/x", "group/subother/repo"] {
+            assert!(
+                check(outside).unwrap_err().contains("not covered"),
+                "{outside}"
+            );
+        }
     }
 
     #[test]

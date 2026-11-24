@@ -31,6 +31,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::config::Config;
+use crate::gitlab::project_allowed;
 use crate::model::{
     ChangedFile, ConversationKey, Discussion, DmPost, EventPayload, FailedJob, MrRef,
     OWNER_RECENT_DMS, SlackMessage, TodoTargetType, Trust, WorkItem,
@@ -682,11 +683,6 @@ fn author_tier(id: Option<&str>, is_bot: bool, config: &Config) -> Trust {
     }
 }
 
-/// True when `gitlab.projects` is empty or one of its prefixes covers the project path.
-pub fn project_allowed(project: &str, prefixes: &[String]) -> bool {
-    prefixes.is_empty() || prefixes.iter().any(|p| project.starts_with(p.as_str()))
-}
-
 /// Keeps the end of `text` within `max` characters, starting at a line, with a note in front.
 /// Used for threads, where the newest messages matter most.
 pub fn cut_front(text: &str, max: usize) -> String {
@@ -1163,6 +1159,7 @@ pub(crate) mod tests {
         assert!(project_allowed("g/r", &[]));
         assert!(project_allowed("g/r", &["g/".into()]));
         assert!(!project_allowed("h/r", &["g/".into()]));
+        assert!(!project_allowed("groupie/repo", &["group".into()]));
     }
 
     pub(crate) fn mention_event(id: RowId, channel: &str, ts: &str) -> Event {

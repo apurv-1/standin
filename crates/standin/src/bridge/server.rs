@@ -107,16 +107,9 @@ impl DaemonReadTable {
             .ok_or_else(|| ReadError::Refused("GitLab is not configured".into()))
     }
 
-    /// True when a project path is inside `gitlab.projects`. An empty list allows every project.
+    /// True when a project path is inside `gitlab.projects`, by the shared segment-aware check.
     fn path_allowed(&self, path: &str) -> bool {
-        if self.project_prefixes.is_empty() {
-            return true;
-        }
-        let path = path.trim_matches('/').to_lowercase();
-        self.project_prefixes.iter().any(|prefix| {
-            let prefix = prefix.trim_matches('/').to_lowercase();
-            !prefix.is_empty() && (path == prefix || path.starts_with(&format!("{prefix}/")))
-        })
+        crate::gitlab::project_allowed(path, &self.project_prefixes)
     }
 
     /// Refuses a project outside `gitlab.projects`. A numeric id is resolved to its path first.
