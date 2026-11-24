@@ -363,6 +363,9 @@ async fn run_work(
         (None, Some(ws)) => ws.dir.clone(),
         (None, None) => run_dir(&deps.paths, run_id)?,
     };
+    // Cleanup removes directories untouched for two days. Marking the directory used at each run
+    // keeps it while its session lives, because a session retires after a day without a run.
+    mark_used(&cwd);
 
     let token = (lane == Lane::Research).then(|| deps.reads.open_run(run_id));
     let outcome = async {
@@ -740,6 +743,15 @@ fn load_workspace(store: &dyn Store, dir: &Path) -> Option<Workspace> {
         .ok()
         .flatten()?;
     serde_json::from_str(&json).ok()
+}
+
+/// Sets the directory's modification time to now.
+fn mark_used(dir: &Path) {
+    let touched =
+        std::fs::File::open(dir).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    if let Err(err) = touched {
+        tracing::warn!(dir = %dir.display(), error = %err, "could not mark the directory used");
+    }
 }
 
 async fn remove_quietly(repos: &dyn Repos, dir: &Path) {
@@ -1672,6 +1684,44 @@ pub(crate) mod tests {
         assert_eq!(session.id, "sess-new");
         assert_eq!(session.runs, 1);
         assert_eq!(session.cwd, cwd);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_run_marks_its_session_directory_used_so_cleanup_keeps_it() {
+        let s = setup(vec![Ok(output(vec![]))], None);
+        let mut work = mention_work();
+        let cwd = s.deps.paths.runs_dir.join("old");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let three_days = Duration::from_secs(3 * 24 * 60 * 60);
+        std::fs::File::open(&cwd)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - three_days)
+            .unwrap();
+        work.conversation.session = Some(SessionRef {
+            harness: HarnessKind::Claude,
+            id: "old".into(),
+            lane: Lane::Research,
+            cwd: cwd.clone(),
+            started_at: t0(),
+            last_used_at: t0(),
+            cost_usd: 0.0,
+            runs: 1,
+            owner_only: false,
+        });
+        run_work(&work, None, &s.deps, &FakeLanes::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            s.harness.requests.borrow()[0].resume.as_deref(),
+            Some("old")
+        );
+        let age = std::fs::metadata(&cwd)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        assert!(age < Duration::from_secs(60), "{age:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

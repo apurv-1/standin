@@ -100,6 +100,7 @@ Such a run starts a new session in a fresh worktree, so a push is never built in
 
 At most `limits.parallel_runs` (default 2) Claude runs happen at once.
 Owner lane work always goes first.
+Every run marks its working directory as used, and hourly cleanup removes only directories unused for 48 hours, so a live session never loses its directory.
 Everything else waits in SQLite, not in memory.
 
 ## Context pack

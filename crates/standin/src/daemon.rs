@@ -695,7 +695,8 @@ impl Daemon {
     }
 
     /// Removes worktrees and run directories nothing needs: not a pending change, and untouched
-    /// for `STALE_DIR_AFTER`, which is longer than a session lives.
+    /// for `STALE_DIR_AFTER`. Every run marks its directory used when it starts, and a session
+    /// retires after a day without a run, so a live session's directory is never this old.
     async fn clean_dirs(&self, pending: &[Proposal]) {
         let mut keep: Vec<PathBuf> = pending
             .iter()
