@@ -484,6 +484,17 @@ pub trait GitlabApi {
     /// A fresh copy of one MR. The executor uses it to re-check the head right before acting.
     fn mr<'a>(&'a self, project: &'a str, iid: u64) -> LocalFuture<'a, Result<MrRef, ApiError>>;
 
+    /// The MR description as Markdown, empty when it has none. Read for context packs only.
+    /// The default returns an empty description, so fakes need not implement it.
+    fn mr_description<'a>(
+        &'a self,
+        project: &'a str,
+        iid: u64,
+    ) -> LocalFuture<'a, Result<String, ApiError>> {
+        let _ = (project, iid);
+        Box::pin(async { Ok(String::new()) })
+    }
+
     /// Changed files with diffs.
     fn mr_changes<'a>(
         &'a self,

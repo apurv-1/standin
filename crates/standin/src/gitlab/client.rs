@@ -803,6 +803,21 @@ impl GitlabApi for GitlabClient {
         })
     }
 
+    fn mr_description<'a>(
+        &'a self,
+        project: &'a str,
+        iid: u64,
+    ) -> LocalFuture<'a, Result<String, ApiError>> {
+        Box::pin(async move {
+            let raw = self.get_json(&Self::mr_path(project, iid)?, &[]).await?;
+            Ok(raw
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned())
+        })
+    }
+
     fn mr_changes<'a>(
         &'a self,
         project: &'a str,

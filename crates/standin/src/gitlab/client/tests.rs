@@ -949,3 +949,22 @@ async fn bad_json_is_a_decode_error() {
     http.on(Method::Get, "user", text("<html>login</html>"));
     assert!(matches!(client(&http).me().await, Err(ApiError::Decode(_))));
 }
+
+#[tokio::test]
+async fn mr_descriptions_are_read_and_may_be_missing() {
+    let http = FakeHttp::default();
+    http.get(
+        "projects/group%2Frepo/merge_requests/12",
+        json!({ "iid": 12, "description": "Fixes the cache." }),
+    )
+    .get(
+        "projects/group%2Frepo/merge_requests/13",
+        json!({ "iid": 13, "description": null }),
+    );
+    let client = client(&http);
+    assert_eq!(
+        client.mr_description("group/repo", 12).await.unwrap(),
+        "Fixes the cache."
+    );
+    assert_eq!(client.mr_description("group/repo", 13).await.unwrap(), "");
+}

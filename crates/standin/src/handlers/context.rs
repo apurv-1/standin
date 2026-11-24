@@ -46,7 +46,7 @@ pub const MAX_LINKS: usize = 3;
 /// At most this many messages of a Slack thread are read.
 const THREAD_LIMIT: u32 = 200;
 /// Cache version tag, bumped when the rendering changes.
-const RENDER_VERSION: &str = "r1";
+const RENDER_VERSION: &str = "r2";
 
 /// One piece of context.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -450,6 +450,7 @@ async fn mr_piece(
         return Ok((piece, mr, unresolved));
     }
 
+    let description = gitlab.mr_description(project, iid).await?;
     let changes = gitlab.mr_changes(project, iid).await?;
     let jobs = if read_pipeline {
         match gitlab.head_pipeline(project, iid).await? {
@@ -461,7 +462,7 @@ async fn mr_piece(
     } else {
         Vec::new()
     };
-    let text = render_mr(&mr, &changes, &unresolved, &jobs);
+    let text = render_mr(&mr, &description, &changes, &unresolved, &jobs);
     let trust = std::iter::once(mr.author.as_str())
         .chain(
             unresolved
@@ -481,10 +482,12 @@ async fn mr_piece(
     Ok((piece, mr, unresolved))
 }
 
-/// The MR as text: header, unresolved discussions, failed jobs, then the changed files with diffs.
+/// The MR as text: header, description, unresolved discussions, failed jobs, then the changed
+/// files with diffs.
 /// Diffs come last, because they are the first thing the cap cuts.
 pub fn render_mr(
     mr: &MrRef,
+    description: &str,
     changes: &[ChangedFile],
     discussions: &[Discussion],
     jobs: &[FailedJob],
@@ -505,6 +508,12 @@ pub fn render_mr(
         ),
         format!("url: {}", mr.web_url),
     ];
+    let description = description.trim();
+    if !description.is_empty() {
+        out.push(String::new());
+        out.push("Description:".into());
+        out.push(description.to_owned());
+    }
     if !discussions.is_empty() {
         out.push(String::new());
         out.push("Unresolved discussions:".into());
@@ -848,8 +857,10 @@ pub(crate) mod tests {
                 created_at: t0(),
             }],
         }];
-        let text = render_mr(&mr, &changes, &discussions, &[]);
+        let text = render_mr(&mr, "  Fixes the cache.\n", &changes, &discussions, &[]);
+        let description = text.find("Description:\nFixes the cache.").unwrap();
         let d = text.find("discussion d1 at a.rs:4").unwrap();
+        assert!(description < d);
         let diff = text.find("@@ -1 +1 @@").unwrap();
         assert!(d < diff);
         assert!(text.contains("@bob: why?"));
