@@ -1,51 +1,69 @@
 # Slack app manifest for standin.
 # Create the app at https://api.slack.com/apps -> "Create New App" -> "From a manifest", then:
 #   1. Basic Information -> App-Level Tokens: create a token with the connections:write scope. This is SLACK_APP_TOKEN (xapp-).
-#   2. Install the app to the workspace. The Bot User OAuth Token is SLACK_BOT_TOKEN (xoxb-),
+#      standin uses it only to open the Socket Mode websocket (apps.connections.open).
+#   2. Install the app to the workspace while signed in as the owner. The Bot User OAuth Token is SLACK_BOT_TOKEN (xoxb-),
 #      and the User OAuth Token is SLACK_USER_TOKEN (xoxp-).
+#   3. After changing scopes or events in this file, reinstall the app so the tokens get them.
 display_information:
   name: standin
-  description: Handles your GitLab merge requests and Slack mentions, and asks before it speaks for you.
+  description: Picks up what is addressed to you in Slack and GitLab, prepares the work with your Claude, and asks before it speaks for you.
 features:
   bot_user:
     display_name: standin
     always_online: true
   app_home:
     home_tab_enabled: false
-    # The Messages tab is the remote control: proposals arrive here.
+    # The Messages tab is the remote control: cards and answers arrive here.
     messages_tab_enabled: true
-    # Lets the owner type "pause", "resume", "status", and plain instructions in the DM.
+    # Lets the owner type instructions and the commands pause, resume, status, budget, log and "do it" in the DM.
     messages_tab_read_only_enabled: false
 oauth_config:
   scopes:
     bot:
-      # Post and update the approval DMs.
+      # Post cards and answers in the owner's DM, and update a card in place.
       - chat:write
-      # Open the DM channel with the owner.
+      # Open the DM channel with the owner at startup (conversations.open).
       - im:write
-      # Receive the owner's DM commands and instructions through the message.im event.
+      # Receive the owner's DMs to the bot through the message.im bot event.
       - im:history
     user:
       # Post approved replies and messages as the owner.
       - chat:write
-      # Find messages that mention the owner or one of the owner's user groups.
+      # The safety sweep: find messages that mention the owner or one of the owner's user groups (search.messages).
       - search:read
-      # Read the thread around a mention, in public and private channels, DMs, and group DMs.
+      # Receive user events and read the thread around a mention, in public and private channels, DMs, and group DMs.
       - channels:history
       - groups:history
       - im:history
       - mpim:history
-      # Turn a channel or person named in a DM instruction into an id, and show names in drafts.
+      # Show channel names on cards and in prompts (conversations.info, conversations.list).
+      # im:read and mpim:read let conversations.info answer for DMs and group DMs too.
       - channels:read
       - groups:read
+      - im:read
+      - mpim:read
+      # Show people's names instead of ids (users.info, users.list).
       - users:read
 settings:
   event_subscriptions:
     bot_events:
       # Messages the owner types in the DM with the app.
       - message.im
+    # Events Slack sends on behalf of the owner, for every conversation the owner is in.
+    # standin keeps only messages that mention the owner or a listed user group and drops the rest locally,
+    # so a mention arrives within a second instead of waiting for the next sweep.
+    user_events:
+      # Public channels the owner is a member of.
+      - message.channels
+      # Private channels the owner is a member of.
+      - message.groups
+      # The owner's direct messages.
+      - message.im
+      # The owner's group DMs.
+      - message.mpim
   interactivity:
-    # Delivers the Approve, Reject, and Edit button clicks and the edit modal.
+    # Delivers the Approve, Edit, Reject and Answer taps and the Edit and Answer modals.
     is_enabled: true
   org_deploy_enabled: false
   # Events arrive over a websocket the daemon opens, so no public URL is needed.
