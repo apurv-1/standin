@@ -104,6 +104,9 @@ Everything else waits in SQLite, not in memory.
 
 Before a new session starts, plain code builds a context pack with REST calls:
 the thread text with names resolved, the MR title, description, changed files, unresolved discussions and failed job log tails, and the owner's last 12 DMs for owner lane work.
+In the owner's DM history each line says whether the owner or standin wrote it.
+standin's own lines can quote other people's text, so a history that holds any of them is labeled with the lowest tier, not as the owner's.
+CI job and stage names come from the branch's `.gitlab-ci.yml`, so they go inside the fence with the job log.
 Each piece is cached by version: the thread's latest ts, the MR head sha.
 Claude gets this as untrusted data inside fenced blocks.
 
