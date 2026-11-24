@@ -140,6 +140,17 @@ pub struct Daemon {
 
 /// Runs the daemon until a stop signal.
 pub async fn run(paths: Paths) -> anyhow::Result<()> {
+    // The stop signals are caught before anything slow. Startup can take many seconds, and the
+    // default action for SIGTERM kills the process, which launchd counts as a crash and restarts.
+    // Quitting the menu bar app right after opening it, or right after login, sends exactly that.
+    let stop_signals = stop_signals();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let signals = tokio::task::spawn_local(async move {
+        wait_for_stop_signal(stop_signals).await;
+        tracing::info!("standin stopping");
+        let _ = stop_tx.send(true);
+    });
+
     paths
         .ensure_dirs()
         .with_context(|| format!("could not create {}", paths.state_dir.display()))?;
@@ -167,7 +178,16 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         }
         _ => None,
     };
-    let identity = verify_identity(&config, slack.as_ref(), gitlab.as_deref()).await?;
+    let Some(identity) = unless_stopped(
+        &stop_rx,
+        verify_identity(&config, slack.as_ref(), gitlab.as_deref()),
+    )
+    .await
+    else {
+        tracing::info!("standin stopped while starting");
+        return Ok(());
+    };
+    let identity = identity?;
     let repos = Rc::new(crate::repos::GitRepos::new(
         paths.repos_dir.clone(),
         paths.worktrees_dir.clone(),
@@ -191,8 +211,11 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         }),
     };
 
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let daemon = Daemon::start(parts, stop_rx.clone()).await?;
+    let Some(daemon) = unless_stopped(&stop_rx, Daemon::start(parts, stop_rx.clone())).await else {
+        tracing::info!("standin stopped while starting");
+        return Ok(());
+    };
+    let daemon = daemon?;
 
     let (events_tx, events_rx) = mpsc::channel(256);
     let socket_api = slack.clone();
@@ -204,12 +227,6 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
             tracing::error!(error = %err, "the Slack socket stopped for good");
         }
     });
-    let signals = tokio::task::spawn_local(async move {
-        wait_for_stop_signal().await;
-        tracing::info!("standin stopping");
-        let _ = stop_tx.send(true);
-    });
-
     let power_setting = daemon.config.power.keep_awake;
     let power = tokio::task::spawn_local(crate::power::hold_while_running(
         power_setting,
@@ -224,13 +241,24 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
     result
 }
 
-/// Waits for SIGTERM or SIGINT.
-async fn wait_for_stop_signal() {
+/// Handlers for SIGTERM and SIGINT. From here on those signals no longer kill the process.
+/// `None` when they could not be installed.
+fn stop_signals() -> Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)> {
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut int)) = (
+    match (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
-    ) else {
+    ) {
+        (Ok(term), Ok(int)) => Some((term, int)),
+        _ => None,
+    }
+}
+
+/// Waits for SIGTERM or SIGINT.
+async fn wait_for_stop_signal(
+    signals: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+) {
+    let Some((mut term, mut int)) = signals else {
         // Without signal handlers the daemon can still be stopped by a kill; it just will not
         // clean up first.
         std::future::pending::<()>().await;
@@ -239,6 +267,26 @@ async fn wait_for_stop_signal() {
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}
+    }
+}
+
+/// Runs `work` unless a stop comes first. `None` means the stop came first, and `work` is
+/// dropped, which also ends any child process it started.
+async fn unless_stopped<T>(
+    stop: &watch::Receiver<bool>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let mut stop = stop.clone();
+    let stopped = async move {
+        if stop.wait_for(|stopped| *stopped).await.is_err() {
+            // The sender is gone without a stop, so none will come.
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stopped => None,
+        out = work => Some(out),
     }
 }
 
@@ -1998,6 +2046,30 @@ fn card_state(proposal: &Proposal) -> CardState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stop_during_startup_wins_over_slow_work() {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            "started"
+        };
+        let stopping = async {
+            tokio::task::yield_now().await;
+            stop_tx.send(true).unwrap();
+        };
+        let (out, ()) = tokio::join!(unless_stopped(&stop_rx, slow), stopping);
+        assert_eq!(out, None);
+    }
+
+    #[tokio::test]
+    async fn startup_work_finishes_when_no_stop_comes() {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        assert_eq!(unless_stopped(&stop_rx, async { 7 }).await, Some(7));
+        // A sender gone without a stop never counts as one.
+        drop(stop_tx);
+        assert_eq!(unless_stopped(&stop_rx, async { 8 }).await, Some(8));
+    }
 
     #[test]
     fn cleanup_removes_only_stale_transcripts_of_deleted_run_directories() {
