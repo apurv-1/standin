@@ -1,0 +1,38 @@
+# Many mistakes at once. config.rs tests expect every one of them in a single error.
+work_dir = "relative/path"
+trust = "everyone"
+
+[polcy]
+
+[owner]
+slack_user_id = "bob"
+
+[slack]
+group_ids = ["S012ABC", "not-a-group"]
+
+[gitlab]
+host = "https://gitlab.com"
+token = "glpat-abcdefghijklmnop1234"
+
+[poll]
+gitlab_minutes = "ten"
+slack_sweep_minutes = 0
+
+[models.owner]
+effort = "extreme"
+
+[models.research]
+model = "-x"
+temperature = 1
+
+[limits]
+daily_usd = 0
+parallel_runs = 0
+
+[policy]
+slack_reply = "auto"
+mr_merge = "ask"
+gitlab_note = "auto"
+
+[power]
+keep_awake = "sometimes"
