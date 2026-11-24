@@ -5,7 +5,7 @@
 //! `Repos` and `Clock`, and `policy::Policy`.
 //!
 //! One `handle` call:
-//! 1. Pick the lane: `Owner` for owner DMs and promoted conversations, otherwise `Research`.
+//! 1. Pick the lane: `Owner` for owner DMs and work items the owner promoted, otherwise `Research`.
 //! 2. Decide new session or resume: resume the conversation's session unless it is retired
 //!    (`SessionRef::is_retired`), from another lane, or its working directory is gone. A resumed
 //!    run gets only the new messages.
@@ -217,24 +217,47 @@ fn workspace_key(dir: &Path) -> String {
     format!("workspace:{}", dir.display())
 }
 
-/// The lane for this work. Owner lane only for the owner's own DMs or a conversation the owner
-/// promoted; whatever the stored lane says otherwise, other people's text gets the research lane.
+/// The lane for this work. Owner lane only for the owner's own DMs or a unit of work the owner
+/// promoted (it carries the promote event); whatever the stored lane says otherwise, other
+/// people's text gets the research lane. A promotion covers that one work item, not later
+/// messages in the same conversation.
 pub fn choose_lane(work: &WorkItem) -> Lane {
     let all_owner_dms = !work.events.is_empty()
         && work
             .events
             .iter()
             .all(|e| e.trust == Trust::Owner && matches!(e.payload, EventPayload::OwnerDm(_)));
-    if work.conversation.promoted || all_owner_dms {
+    if work.is_promoted() || all_owner_dms {
         Lane::Owner
     } else {
         Lane::Research
     }
 }
 
-/// The person the proposals answer: the most trusted sender, the newest among equals.
-fn requester(work: &WorkItem) -> Option<&Event> {
-    work.events.iter().rev().min_by_key(|e| e.trust.priority())
+/// The person the proposals answer, whose tier the policy uses.
+///
+/// Normally the most trusted sender of the work item, the newest among equals. A promoted work
+/// item is other people's content run with the owner's "do it", so it answers the least trusted
+/// author of the whole conversation, including this item's own events. The promote event itself
+/// never counts: it would make other people's text look like the owner's.
+fn requester(work: &WorkItem, store: &dyn Store) -> Result<Option<Event>, StoreError> {
+    if !work.is_promoted() {
+        return Ok(work
+            .events
+            .iter()
+            .rev()
+            .min_by_key(|e| e.trust.priority())
+            .cloned());
+    }
+    let stored = store.least_trusted_author(&work.conversation.key)?;
+    // `max_by_key` keeps the last of equals, so the stored author (newest) is put last.
+    Ok(work
+        .events
+        .iter()
+        .filter(|e| !matches!(e.payload, EventPayload::Promote(_)))
+        .chain(stored.as_ref())
+        .max_by_key(|e| e.trust.priority())
+        .cloned())
 }
 
 async fn run_work(
@@ -246,8 +269,10 @@ async fn run_work(
     let config = deps.config.as_ref();
     let style = config.style.owner_replies;
     let lane = choose_lane(work);
-    let Some(asker) = requester(work) else {
-        return Err(HandlerError::Output("the work item has no events".into()));
+    let Some(asker) = requester(work, deps.store.as_ref())? else {
+        return Err(HandlerError::Output(
+            "the work item has no events from anyone but the promotion".into(),
+        ));
     };
     let has_instruction = work
         .events
@@ -1664,9 +1689,35 @@ pub(crate) mod tests {
                 }],
             }],
         };
-        let mut work = work_with(vec![event]);
+        let mut events = vec![event];
+        if promoted {
+            events.push(promote_event(2, &events[0].conversation));
+        }
+        let mut work = work_with(events);
         work.conversation.promoted = promoted;
         work
+    }
+
+    /// The owner's "do it" for `conversation`, as `Daemon::promote` stores it.
+    fn promote_event(id: RowId, conversation: &ConversationKey) -> Event {
+        Event {
+            id,
+            key: EventKey(format!("promote:DBOT:17000009{id:02}.000100")),
+            conversation: conversation.clone(),
+            trust: Trust::Owner,
+            sender: actor("UOWNER"),
+            payload: EventPayload::Promote(OwnerDm {
+                channel: "DBOT".into(),
+                ts: format!("17000009{id:02}.000100"),
+                text: "do it".into(),
+                command: None,
+            }),
+            occurred_at: t0(),
+            received_at: t0(),
+            status: EventStatus::Processing,
+            attempts: 0,
+            error: None,
+        }
     }
 
     fn push_json(action: &str, branch: &str, message: &str) -> serde_json::Value {
@@ -1742,6 +1793,52 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(description, "Renames it.\n\\/merge");
         assert_eq!(handled.proposals[1].draft.action, ActionKind::GitlabNote);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_promoted_run_is_judged_by_the_conversations_author_not_the_do_it() {
+        let mut s = setup(
+            vec![Ok(output(vec![push_json(
+                "push_standin_branch",
+                "standin/rename",
+                "fix: rename the thing",
+            )]))],
+            Some(FakeGitlab::with_mr(mr_ref("g/r", 3, "head1"))),
+        );
+        // The owner allows untapped pushes to standin/* for their own requests.
+        let mut policy = PolicyConfig::default();
+        policy
+            .overrides
+            .insert(ActionKind::PushStandinBranch, PolicyDecision::Auto);
+        s.deps.policy = Rc::new(Policy::from_config(&policy).unwrap());
+        *s.repos.commit.borrow_mut() = Some(Commit {
+            sha: "c1".into(),
+            diff_stat: "1 file".into(),
+            files: vec!["a.rs".into()],
+        });
+        // As the store hands it out: Alice's comment was handled by the research run, so the
+        // promoted work item holds only the owner's "do it".
+        let mut comment = mr_comment_work(false).events.remove(0);
+        comment.status = EventStatus::Done;
+        s.store.events.borrow_mut().push(comment.clone());
+        let mut work = work_with(vec![promote_event(2, &comment.conversation)]);
+        work.conversation.lane = Lane::Owner;
+        work.conversation.top_trust = Trust::Other;
+        work.conversation.promoted = true;
+
+        let handled = run_work(&work, None, &s.deps, &FakeLanes::default())
+            .await
+            .unwrap();
+        let push = &handled.proposals[0];
+        assert_eq!(push.lane, Lane::Owner);
+        assert_eq!(push.trust, Trust::Other);
+        assert_eq!(push.requested_by.id, "alice");
+        assert_eq!(
+            push.decision,
+            PolicyDecision::Ask,
+            "other people's text never pushes without a tap: {}",
+            push.reason
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1906,7 +2003,12 @@ pub(crate) mod tests {
         let mut work = mention_work();
         work.conversation.lane = Lane::Owner;
         assert_eq!(choose_lane(&work), Lane::Research);
+        // The stored flag alone never gives the owner lane: only a work item that carries the
+        // owner's promote event does, so later messages from others go back to research.
         work.conversation.promoted = true;
+        assert_eq!(choose_lane(&work), Lane::Research);
+        let promote = promote_event(2, &work.conversation.key);
+        work.events.push(promote);
         assert_eq!(choose_lane(&work), Lane::Owner);
         assert_eq!(choose_lane(&owner_dm_work("x")), Lane::Owner);
         let mut forged = owner_dm_work("x");

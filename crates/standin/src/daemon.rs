@@ -1146,32 +1146,46 @@ impl Daemon {
         lines.join("\n")
     }
 
-    /// "do it": the research lane work behind a card moves to the owner lane and runs again.
+    /// "do it": the research lane work behind one card runs once more, in the owner lane.
+    ///
+    /// The target must be clear. A reply in a card's thread names that card's conversation. A
+    /// top-level "do it" promotes only when exactly one research card is pending; with more than
+    /// one, standin asks which one instead of guessing.
     async fn promote(self: &Rc<Self>, dm: &OwnerDm, card: Option<ConversationKey>) {
-        let target = card.or_else(|| {
-            let mut pending = self
-                .store
-                .proposals_with_status(ProposalStatus::Pending)
-                .unwrap_or_default();
-            pending.retain(|p| p.lane == Lane::Research);
-            pending
-                .into_iter()
-                .max_by_key(|p| p.id)
-                .map(|p| p.conversation)
-        });
-        let Some(key) = target else {
-            self.tell("There is no card from someone else's request to take over.")
-                .await;
-            return;
+        let key = match card {
+            Some(key) => key,
+            None => {
+                let mut pending = self
+                    .store
+                    .proposals_with_status(ProposalStatus::Pending)
+                    .unwrap_or_default();
+                pending.retain(|p| p.lane == Lane::Research);
+                pending.sort_by_key(|p| p.id);
+                let mut keys: Vec<ConversationKey> = Vec::new();
+                for p in pending {
+                    if !keys.contains(&p.conversation) {
+                        keys.push(p.conversation);
+                    }
+                }
+                match keys.len() {
+                    0 => {
+                        self.tell("There is no card from someone else's request to take over.")
+                            .await;
+                        return;
+                    }
+                    1 => keys.remove(0),
+                    n => {
+                        let names: Vec<String> = keys.iter().map(describe_conversation).collect();
+                        self.tell(&format!(
+                            "{n} cards are waiting: {}. Reply \"do it\" in the thread of the card you mean.",
+                            names.join("; ")
+                        ))
+                        .await;
+                        return;
+                    }
+                }
+            }
         };
-        if let Err(err) = self.store.promote(&key) {
-            self.tell(&format!(
-                "Could not take over {}: {err}",
-                describe_conversation(&key)
-            ))
-            .await;
-            return;
-        }
         let now = self.now();
         let event = NewEvent {
             key: EventKey(format!("promote:{}:{}", dm.channel, dm.ts)),
@@ -1182,7 +1196,7 @@ impl Daemon {
                 name: String::new(),
                 is_bot: false,
             },
-            payload: EventPayload::OwnerDm(OwnerDm {
+            payload: EventPayload::Promote(OwnerDm {
                 channel: dm.channel.clone(),
                 ts: dm.ts.clone(),
                 text: dm.text.clone(),
@@ -1191,16 +1205,30 @@ impl Daemon {
             occurred_at: now,
             received_at: now,
         };
-        match self.store.insert_event(event, EventStatus::New, now) {
-            Ok(_) => {
+        match self.store.promote(event, now) {
+            Ok(Some(_)) => {
                 self.tell(&format!(
-                    "Taking over {} in the owner lane.",
+                    "Taking over {} in the owner lane, for this one run.",
                     describe_conversation(&key)
                 ))
                 .await;
                 self.wake.notify_one();
             }
-            Err(err) => tracing::error!(error = %err, "could not queue the promoted work"),
+            Ok(None) => {
+                self.tell(&format!(
+                    "Nothing to take over: {} is not waiting in the research lane.",
+                    describe_conversation(&key)
+                ))
+                .await;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "could not queue the promoted work");
+                self.tell(&format!(
+                    "Could not take over {}: {err}",
+                    describe_conversation(&key)
+                ))
+                .await;
+            }
         }
     }
 

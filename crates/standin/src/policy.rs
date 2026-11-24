@@ -26,7 +26,8 @@
 //!    under `standin/`; text actions must have non-empty text; push actions must have a prepared
 //!    change. A failed check is `refuse`.
 //! 3. the trust tier: only the owner's own requests can run without a tap, apart from answers in
-//!    the owner's DM. A promoted conversation keeps the tier of the people who wrote it.
+//!    the owner's DM. A promoted run is judged by the least trusted author of its conversation,
+//!    never by the owner's "do it" (see `handlers::requester`).
 //! 4. the model's `ask_owner` flag and open questions turn `auto` into `ask`,
 //! 5. a confidence below `AUTO_MIN_CONFIDENCE` turns `auto` into `ask`.
 //!

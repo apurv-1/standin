@@ -592,7 +592,7 @@ impl Store for FakeStore {
     ) -> Result<(), StoreError> {
         not_faked("set_session")
     }
-    fn promote(&self, _key: &ConversationKey) -> Result<(), StoreError> {
+    fn promote(&self, _event: NewEvent, _due_at: Timestamp) -> Result<Option<Event>, StoreError> {
         not_faked("promote")
     }
     fn set_card(&self, _key: &ConversationKey, _card: &MessageRef) -> Result<(), StoreError> {

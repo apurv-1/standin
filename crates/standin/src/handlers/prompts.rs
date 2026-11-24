@@ -82,7 +82,7 @@ pub fn new_session_prompt(
     style: ReplyStyle,
 ) -> String {
     let mut out: Vec<String> = Vec::new();
-    out.push(intro(lane, work.conversation.promoted));
+    out.push(intro(lane, work.is_promoted()));
     out.push(String::new());
     if !pack.owner_slack_id.is_empty() {
         out.push(format!(
@@ -228,11 +228,13 @@ fn one_line(text: &str, max: usize) -> String {
 /// handled by the daemon and left out.
 fn events_section(work: &WorkItem) -> Vec<String> {
     let mut out = Vec::new();
+    // A promote event carries the owner's "do it", which is an owner instruction like a DM.
     let dms: Vec<&OwnerDm> = work
         .events
         .iter()
         .filter_map(|e| match &e.payload {
             EventPayload::OwnerDm(dm) if dm.command.is_none() => Some(dm),
+            EventPayload::Promote(dm) => Some(dm),
             _ => None,
         })
         .collect();
@@ -250,7 +252,7 @@ fn events_section(work: &WorkItem) -> Vec<String> {
     }
     for event in &work.events {
         match &event.payload {
-            EventPayload::OwnerDm(_) => {}
+            EventPayload::OwnerDm(_) | EventPayload::Promote(_) => {}
             EventPayload::SlackMention(mention) => {
                 let m = &mention.message;
                 let whom = match &mention.target {
@@ -406,7 +408,10 @@ fn context_section(pack: &ContextPack) -> Vec<String> {
 fn task_section(lane: Lane, work: &WorkItem) -> Vec<String> {
     let mut out = Vec::new();
     let has = |f: &dyn Fn(&EventPayload) -> bool| work.events.iter().any(|e| f(&e.payload));
-    if has(&|p| matches!(p, EventPayload::OwnerDm(dm) if dm.command.is_none())) {
+    if has(&|p| {
+        matches!(p, EventPayload::OwnerDm(dm) if dm.command.is_none())
+            || matches!(p, EventPayload::Promote(_))
+    }) {
         out.push(instruction_task(lane));
     }
     if has(&|p| matches!(p, EventPayload::SlackMention(_))) {

@@ -589,7 +589,7 @@ mod tests {
             ) -> Result<(), StoreError> {
                 unimplemented!("{UNUSED}")
             }
-            fn promote(&self, _: &ConversationKey) -> Result<(), StoreError> {
+            fn promote(&self, _: NewEvent, _: Timestamp) -> Result<Option<Event>, StoreError> {
                 unimplemented!("{UNUSED}")
             }
             fn set_card(&self, _: &ConversationKey, _: &MessageRef) -> Result<(), StoreError> {

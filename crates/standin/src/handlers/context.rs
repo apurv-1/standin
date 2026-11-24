@@ -187,6 +187,8 @@ pub fn targets_from_events(work: &WorkItem, gitlab_host: Option<&str>) -> KnownT
                 targets.add_discussions(discussions);
             }
             EventPayload::MrPipelineFailed { mr, .. } => targets.add_mr(mr),
+            // "do it" names nothing beyond the conversation, which is already a target.
+            EventPayload::Promote(_) => {}
         }
     }
     targets
@@ -258,6 +260,27 @@ pub async fn build(work: &WorkItem, deps: &HandlerDeps) -> Result<ContextPack, H
                 }
             }
             EventPayload::GitlabTodo(_) => {}
+            EventPayload::Promote(dm) => {
+                // The DM history holds the card the owner answered with "do it".
+                if owner_dm.is_none() {
+                    owner_dm = Some((dm.channel.clone(), dm.ts.clone()));
+                }
+                // The research run's events are done, so the promoted run reads the
+                // conversation's own thread or MR here. The "do it" ts is newer than any message
+                // in the thread, so the thread is read again rather than served from the cache.
+                match &work.conversation.key {
+                    ConversationKey::SlackThread { channel, thread_ts } => {
+                        want_thread(channel, thread_ts, &dm.ts);
+                    }
+                    ConversationKey::MergeRequest { project, iid } => {
+                        let key = (project.clone(), *iid);
+                        if !mrs.contains(&key) {
+                            mrs.push(key);
+                        }
+                    }
+                    ConversationKey::Issue { .. } | ConversationKey::OwnerDm { .. } => {}
+                }
+            }
         }
     }
 

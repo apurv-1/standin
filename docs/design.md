@@ -140,6 +140,14 @@ For everyone else's messages.
 - A run that made zero bridge calls when the work needed research fails, and is never reported as "nothing found".
 
 The owner can promote research lane work to the owner lane with one reply in the DM, such as "do it".
+A "do it" must name its target.
+It is either a reply in a card's thread, or a top-level message while exactly one research card is pending.
+With more than one research card pending, standin asks in the DM which one the owner means and promotes nothing.
+A promotion covers one unit of work: the next run of that conversation runs in the owner lane.
+When that run ends, the conversation goes back to the research lane and its owner lane session is dropped.
+A later message from anyone else in that thread or MR is research work again until the owner promotes again.
+The promoted run's proposals and cards are judged by the least trusted author of the conversation, never by the owner's "do it".
+They name that author as the requester.
 
 ## Proposals, policy and the executor
 

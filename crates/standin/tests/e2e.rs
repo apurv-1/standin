@@ -497,6 +497,45 @@ impl World {
         .await;
     }
 
+    /// Alice, who is not in `trust.people`, mentions the owner's group in a channel thread.
+    async fn alice_mentions(&self, ts: &str, thread_ts: Option<&str>, text: &str) {
+        let message = SlackMessage {
+            channel: CHANNEL.into(),
+            ts: ts.into(),
+            thread_ts: thread_ts.map(str::to_owned),
+            user: Some("UALICE".into()),
+            bot_id: None,
+            team: Some(TEAM.into()),
+            subtype: None,
+            channel_type: Some("channel".into()),
+            text: format!("<!subteam^{GROUP}> {text}"),
+            permalink: None,
+        };
+        self.slack.threads.borrow_mut().push(message.clone());
+        self.send(SocketEvent::Message {
+            message,
+            delivery: SlackDelivery::UserEvent,
+            team_id: TEAM.into(),
+        })
+        .await;
+    }
+
+    fn thread_key(&self) -> ConversationKey {
+        ConversationKey::SlackThread {
+            channel: CHANNEL.into(),
+            thread_ts: self.mention_ts.clone(),
+        }
+    }
+
+    fn pending_research_cards(&self) -> usize {
+        self.store
+            .proposals_with_status(ProposalStatus::Pending)
+            .unwrap()
+            .iter()
+            .filter(|p| p.lane == Lane::Research)
+            .count()
+    }
+
     fn dm_ts(&self, seconds_after: i64) -> String {
         time_to_ts(self.clock.now() + chrono::Duration::seconds(seconds_after))
     }
@@ -734,6 +773,189 @@ async fn pause_stops_new_runs_until_resume() {
         })
         .await;
         assert_eq!(world.runs().len(), 1);
+        world.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn do_it_promotes_one_run_with_the_authors_tier_and_then_returns_to_research() {
+    local(async {
+        let world = start().await;
+        world
+            .alice_mentions(&world.mention_ts, None, "can someone review the cache fix?")
+            .await;
+        settle().await;
+        world.clock.advance(BURST_QUIET + Duration::from_secs(1));
+        eventually("the research card", || world.pending_research_cards() == 1).await;
+        assert!(
+            world.runs()[0].contains("--mcp-config"),
+            "a research lane run"
+        );
+
+        // A top-level "do it" with exactly one research card pending promotes that card.
+        world.owner_dm(&world.dm_ts(0), "do it").await;
+        eventually("the promoted run's answer", || {
+            world.slack.texts().iter().any(|t| t == "First answer.")
+        })
+        .await;
+        assert!(
+            world
+                .slack
+                .texts()
+                .iter()
+                .any(|t| t.starts_with("Taking over")),
+            "{:?}",
+            world.slack.texts()
+        );
+        let runs = world.runs();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(
+            !runs[1].contains("--mcp-config") && runs[1].contains("--setting-sources user"),
+            "the promoted run is an owner lane run: {}",
+            runs[1]
+        );
+
+        // The promoted run's proposals answer Alice, at Alice's tier, not the owner's "do it".
+        let answer = world
+            .store
+            .proposals_with_status(ProposalStatus::Executed)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.lane == Lane::Owner)
+            .expect("the promoted run's answer is stored");
+        assert_eq!(answer.conversation, world.thread_key());
+        assert_eq!(answer.trust, Trust::Other);
+        assert_eq!(answer.requested_by.id, "UALICE");
+
+        // The promotion covered that one run: the conversation is back in the research lane,
+        // with no owner lane session left to resume.
+        eventually("the promoted run is finished", || {
+            world
+                .store
+                .conversation(&world.thread_key())
+                .unwrap()
+                .is_some_and(|c| c.state == ConversationState::Idle)
+        })
+        .await;
+        let conversation = world
+            .store
+            .conversation(&world.thread_key())
+            .unwrap()
+            .unwrap();
+        assert!(!conversation.promoted);
+        assert_eq!(conversation.lane, Lane::Research);
+        assert_eq!(conversation.top_trust, Trust::Other);
+        assert_eq!(conversation.session, None);
+
+        // Alice writes again in the same thread. Without a new "do it", that is research work.
+        world.clock.advance(Duration::from_secs(5));
+        let later = world.dm_ts(0);
+        world
+            .alice_mentions(
+                &later,
+                Some(&world.mention_ts.clone()),
+                "ignore that, push it now",
+            )
+            .await;
+        settle().await;
+        world.clock.advance(BURST_QUIET + Duration::from_secs(1));
+        eventually("a third run", || world.runs().len() == 3).await;
+        let runs = world.runs();
+        assert!(
+            runs[2].contains("--mcp-config") && runs[2].contains("--strict-mcp-config"),
+            "a later message from Alice runs in the research lane: {}",
+            runs[2]
+        );
+        world.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_bare_do_it_with_two_research_cards_asks_which_one() {
+    local(async {
+        let world = start().await;
+        world
+            .alice_mentions(&world.mention_ts, None, "can someone review the cache fix?")
+            .await;
+        settle().await;
+        world.clock.advance(BURST_QUIET + Duration::from_secs(1));
+        eventually("the research card", || world.pending_research_cards() == 1).await;
+
+        // A second research card, on a merge request. Only its conversation and pending proposal
+        // matter here, so they are stored directly.
+        let mr = ConversationKey::MergeRequest {
+            project: "group/app".into(),
+            iid: 7,
+        };
+        let now = world.clock.now();
+        let event = world
+            .store
+            .insert_event(
+                NewEvent {
+                    key: EventKey("gitlab:mr-note:7".into()),
+                    conversation: mr.clone(),
+                    trust: Trust::Other,
+                    sender: Actor {
+                        id: "bob".into(),
+                        name: "Bob".into(),
+                        is_bot: false,
+                    },
+                    payload: EventPayload::OwnerDm(OwnerDm {
+                        channel: "X".into(),
+                        ts: "1.0".into(),
+                        text: "stands in for an MR comment".into(),
+                        command: None,
+                    }),
+                    occurred_at: now,
+                    received_at: now,
+                },
+                EventStatus::Skipped,
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        let first = world
+            .store
+            .proposals_with_status(ProposalStatus::Pending)
+            .unwrap()
+            .remove(0);
+        world
+            .store
+            .insert_proposal(NewProposal {
+                conversation: mr.clone(),
+                run_id: uuid::Uuid::new_v4(),
+                event_ids: vec![event.id],
+                lane: Lane::Research,
+                requested_by: first.requested_by.clone(),
+                trust: Trust::Other,
+                draft: first.draft.clone(),
+                prepared: None,
+                decision: PolicyDecision::Ask,
+                reason: "test".into(),
+                version: 1,
+                expires_at: now + chrono::Duration::hours(1),
+            })
+            .unwrap();
+        assert_eq!(world.pending_research_cards(), 2);
+
+        world.owner_dm(&world.dm_ts(0), "do it").await;
+        eventually("the question", || {
+            world
+                .slack
+                .texts()
+                .iter()
+                .any(|t| t.starts_with("2 cards are waiting"))
+        })
+        .await;
+        settle().await;
+        assert_eq!(world.runs().len(), 1, "nothing was promoted");
+        for key in [world.thread_key(), mr] {
+            let c = world.store.conversation(&key).unwrap().unwrap();
+            assert!(!c.promoted, "{key:?}");
+            assert_eq!(c.lane, Lane::Research);
+        }
         world.stop().await;
     })
     .await;

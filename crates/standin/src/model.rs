@@ -314,7 +314,7 @@ pub enum OwnerCommand {
     Budget,
     /// The last audit entries.
     Log,
-    /// "do it": move the research lane work behind the newest card to the owner lane.
+    /// "do it": run the research lane work behind one card once more, in the owner lane.
     Promote,
 }
 
@@ -557,6 +557,7 @@ pub enum EventKind {
     GitlabTodo,
     MrComment,
     MrPipelineFailed,
+    Promote,
 }
 
 /// What happened, with the data the handlers need.
@@ -580,6 +581,10 @@ pub enum EventPayload {
         pipeline: Pipeline,
         jobs: Vec<FailedJob>,
     },
+    /// The owner said "do it" for this research lane conversation. Its work item runs once in the
+    /// owner lane. The DM is the owner's, but the conversation's content is still other people's,
+    /// so this event never raises the conversation's trust and never becomes the requester.
+    Promote(OwnerDm),
 }
 
 impl EventPayload {
@@ -590,12 +595,15 @@ impl EventPayload {
             EventPayload::GitlabTodo(_) => EventKind::GitlabTodo,
             EventPayload::MrComment { .. } => EventKind::MrComment,
             EventPayload::MrPipelineFailed { .. } => EventKind::MrPipelineFailed,
+            EventPayload::Promote(_) => EventKind::Promote,
         }
     }
 
     pub fn source(&self) -> Source {
         match self {
-            EventPayload::OwnerDm(_) | EventPayload::SlackMention(_) => Source::Slack,
+            EventPayload::OwnerDm(_) | EventPayload::SlackMention(_) | EventPayload::Promote(_) => {
+                Source::Slack
+            }
             EventPayload::GitlabTodo(_)
             | EventPayload::MrComment { .. }
             | EventPayload::MrPipelineFailed { .. } => Source::Gitlab,
@@ -721,11 +729,13 @@ pub enum ConversationState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Conversation {
     pub key: ConversationKey,
-    /// The lane for the next run: from the highest trust tier seen, or `Owner` after a promotion.
+    /// The lane for the next run: from the highest trust tier seen, or `Owner` while a promotion
+    /// waits or runs.
     pub lane: Lane,
-    /// Highest trust tier among the events of this conversation.
+    /// Highest trust tier among the events of this conversation. A promote event does not count.
     pub top_trust: Trust,
-    /// Set when the owner promoted this research lane conversation with "do it".
+    /// Set while a promote event of this conversation waits or runs. The store clears it when
+    /// that run ends, so a promotion covers one unit of work.
     pub promoted: bool,
     pub state: ConversationState,
     /// When waiting work may start. `None` unless `state` is `Waiting`.
@@ -742,6 +752,15 @@ pub struct Conversation {
 pub struct WorkItem {
     pub conversation: Conversation,
     pub events: Vec<Event>,
+}
+
+impl WorkItem {
+    /// True when the owner promoted this unit of work: it carries a promote event.
+    pub fn is_promoted(&self) -> bool {
+        self.events
+            .iter()
+            .any(|e| matches!(e.payload, EventPayload::Promote(_)))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

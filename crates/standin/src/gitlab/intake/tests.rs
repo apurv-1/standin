@@ -320,7 +320,7 @@ impl Store for FakeStore {
         unreachable!()
     }
 
-    fn promote(&self, _key: &ConversationKey) -> Result<(), StoreError> {
+    fn promote(&self, _event: NewEvent, _due_at: Timestamp) -> Result<Option<Event>, StoreError> {
         unreachable!()
     }
 

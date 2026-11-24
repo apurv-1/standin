@@ -33,6 +33,10 @@
 //!   older runs in the same conversation. Proposals from the same run share one card.
 //! - A session is only stored on a conversation of the same lane, so a research session can never
 //!   be resumed in the owner lane after a promotion.
+//! - A promotion covers one unit of work. `promote` stores the owner's promote event and moves the
+//!   conversation to the owner lane in one transaction. When the run holding that event ends, the
+//!   conversation goes back to the research lane and its owner lane session is dropped. A promote
+//!   event never raises the conversation's top trust.
 //! - A database written by standin v1 is refused, not changed, because v1 may still be running
 //!   on it.
 
@@ -350,7 +354,8 @@ fn sane_cost(cost: f64) -> f64 {
     }
 }
 
-/// The lane a conversation runs in: the owner lane for owner work or after a promotion.
+/// The lane a conversation runs in: the owner lane for owner work or while a promotion waits or
+/// runs.
 fn lane_for(top_trust: Trust, promoted: bool) -> Lane {
     if promoted {
         Lane::Owner
@@ -568,6 +573,24 @@ fn settle_conversation(
             [key],
         )?;
     }
+    end_promotions(conn, Some(key))
+}
+
+/// A promotion covers one unit of work. Once no promote event of a promoted conversation waits or
+/// runs, the conversation goes back to the lane of its top trust (`Trust::lane`), and the owner
+/// lane session of the promoted run is dropped, so later messages from other people start in the
+/// research lane again. `key` limits this to one conversation; `None` checks all of them.
+fn end_promotions(conn: &Connection, key: Option<&str>) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE conversations SET promoted = 0,
+           lane = CASE top_trust WHEN 'owner' THEN 'owner' ELSE 'research' END,
+           session = CASE top_trust WHEN 'owner' THEN session ELSE NULL END
+         WHERE promoted = 1 AND (?1 IS NULL OR key = ?1)
+           AND NOT EXISTS (SELECT 1 FROM events e
+                           WHERE e.conversation = conversations.key AND e.kind = 'promote'
+                             AND e.status IN ('new', 'processing'))",
+        [key],
+    )?;
     Ok(())
 }
 
@@ -579,75 +602,9 @@ impl Store for SqliteStore {
         due_at: Timestamp,
     ) -> Result<Option<Event>, StoreError> {
         let tx = self.immediate()?;
-        // Checked first, so a duplicate leaves its conversation untouched.
-        if self.has_event_in(&tx, &event.key)? {
-            return Ok(None);
-        }
-        let key = event.conversation.to_string();
-        let occurred = ts(event.occurred_at);
-        tx.execute(
-            "INSERT INTO conversations
-               (key, dm_channel, lane, top_trust, promoted, state, due_at, session, card,
-                last_event_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, 0, 'idle', NULL, NULL, NULL, ?5, ?6)
-             ON CONFLICT (key) DO UPDATE SET last_event_at = MAX(last_event_at, excluded.last_event_at)",
-            params![
-                key,
-                dm_channel(&event.conversation),
-                name(&event.trust.lane())?,
-                name(&event.trust)?,
-                occurred,
-                ts(event.received_at),
-            ],
-        )?;
-
-        let id: RowId = tx.query_row(
-            "INSERT INTO events
-               (key, kind, conversation, trust, sender, payload, occurred_at, received_at, status,
-                attempts, error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL)
-             RETURNING id",
-            params![
-                event.key.0,
-                name(&event.payload.kind())?,
-                key,
-                name(&event.trust)?,
-                serde_json::to_string(&event.sender)?,
-                serde_json::to_string(&event.payload)?,
-                occurred,
-                ts(event.received_at),
-                name(&status)?,
-            ],
-            |r| r.get(0),
-        )?;
-
-        // Only new work raises the conversation's trust and schedules it. A skipped event is
-        // remembered so it is never handled, and must not change how other work is ordered.
-        if status == EventStatus::New {
-            let Some(current) = load_conversation(&tx, &key)? else {
-                return Err(StoreError::Corrupt(format!("conversation {key} vanished")));
-            };
-            let top_trust = current.top_trust.min(event.trust);
-            let lane = lane_for(top_trust, current.promoted);
-            // A session never changes lanes. When the lane changes, the next run starts fresh.
-            let keep_session = current.session.as_ref().is_some_and(|s| s.lane == lane);
-            tx.execute(
-                "UPDATE conversations SET top_trust = ?2, lane = ?3,
-                   session = CASE WHEN ?4 THEN session ELSE NULL END,
-                   state = CASE WHEN state = 'running' THEN 'running' ELSE 'waiting' END,
-                   due_at = ?5
-                 WHERE key = ?1",
-                params![
-                    key,
-                    name(&top_trust)?,
-                    name(&lane)?,
-                    keep_session,
-                    ts(due_at)
-                ],
-            )?;
-        }
+        let stored = self.insert_event_in(&tx, event, status, due_at)?;
         tx.commit()?;
-        Ok(Some(Event::from_new(id, event, status)))
+        Ok(stored)
     }
 
     fn has_event(&self, key: &EventKey) -> Result<bool, StoreError> {
@@ -795,6 +752,8 @@ impl Store for SqliteStore {
             "UPDATE conversations SET state = 'idle', due_at = NULL WHERE state = 'running'",
             [],
         )?;
+        // A promoted run that failed here is over: its promotion ends with it.
+        end_promotions(&tx, None)?;
         tx.commit()?;
         Ok(recovered as u64)
     }
@@ -878,13 +837,42 @@ impl Store for SqliteStore {
         Ok(())
     }
 
-    fn promote(&self, key: &ConversationKey) -> Result<(), StoreError> {
-        self.conn.execute(
-            "UPDATE conversations SET lane = 'owner', promoted = 1, session = NULL
-             WHERE key = ?1 AND lane = 'research'",
-            [key.to_string()],
+    fn promote(&self, event: NewEvent, due_at: Timestamp) -> Result<Option<Event>, StoreError> {
+        if !matches!(event.payload, EventPayload::Promote(_)) {
+            return Ok(None);
+        }
+        let tx = self.immediate()?;
+        let key = event.conversation.to_string();
+        let research = matches!(
+            load_conversation(&tx, &key)?,
+            Some(c) if c.lane == Lane::Research
+        );
+        if !research || self.has_event_in(&tx, &event.key)? {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE conversations SET lane = 'owner', promoted = 1, session = NULL WHERE key = ?1",
+            [&key],
         )?;
-        Ok(())
+        let stored = self.insert_event_in(&tx, event, EventStatus::New, due_at)?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    fn least_trusted_author(
+        &self,
+        conversation: &ConversationKey,
+    ) -> Result<Option<Event>, StoreError> {
+        let mut events = load_events(
+            &self.conn,
+            &format!(
+                "SELECT {EVENT_COLS} FROM events WHERE conversation = ?1 AND kind != 'promote'
+                 ORDER BY CASE trust WHEN 'other' THEN 0 WHEN 'trusted' THEN 1 ELSE 2 END, id DESC
+                 LIMIT 1"
+            ),
+            [conversation.to_string()],
+        )?;
+        Ok(events.pop())
     }
 
     fn set_card(&self, key: &ConversationKey, card: &MessageRef) -> Result<(), StoreError> {
@@ -1129,6 +1117,88 @@ impl Store for SqliteStore {
 }
 
 impl SqliteStore {
+    /// `Store::insert_event` inside the caller's transaction.
+    fn insert_event_in(
+        &self,
+        tx: &Transaction<'_>,
+        event: NewEvent,
+        status: EventStatus,
+        due_at: Timestamp,
+    ) -> Result<Option<Event>, StoreError> {
+        // Checked first, so a duplicate leaves its conversation untouched.
+        if self.has_event_in(tx, &event.key)? {
+            return Ok(None);
+        }
+        let key = event.conversation.to_string();
+        let occurred = ts(event.occurred_at);
+        tx.execute(
+            "INSERT INTO conversations
+               (key, dm_channel, lane, top_trust, promoted, state, due_at, session, card,
+                last_event_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0, 'idle', NULL, NULL, NULL, ?5, ?6)
+             ON CONFLICT (key) DO UPDATE SET last_event_at = MAX(last_event_at, excluded.last_event_at)",
+            params![
+                key,
+                dm_channel(&event.conversation),
+                name(&event.trust.lane())?,
+                name(&event.trust)?,
+                occurred,
+                ts(event.received_at),
+            ],
+        )?;
+
+        let id: RowId = tx.query_row(
+            "INSERT INTO events
+               (key, kind, conversation, trust, sender, payload, occurred_at, received_at, status,
+                attempts, error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL)
+             RETURNING id",
+            params![
+                event.key.0,
+                name(&event.payload.kind())?,
+                key,
+                name(&event.trust)?,
+                serde_json::to_string(&event.sender)?,
+                serde_json::to_string(&event.payload)?,
+                occurred,
+                ts(event.received_at),
+                name(&status)?,
+            ],
+            |r| r.get(0),
+        )?;
+
+        // Only new work raises the conversation's trust and schedules it. A skipped event is
+        // remembered so it is never handled, and must not change how other work is ordered.
+        if status == EventStatus::New {
+            let Some(current) = load_conversation(tx, &key)? else {
+                return Err(StoreError::Corrupt(format!("conversation {key} vanished")));
+            };
+            // The owner's "do it" is not content of the conversation, so it never raises its trust.
+            let top_trust = match event.payload {
+                EventPayload::Promote(_) => current.top_trust,
+                _ => current.top_trust.min(event.trust),
+            };
+            let lane = lane_for(top_trust, current.promoted);
+            // A session never changes lanes. When the lane changes, the next run starts fresh.
+            let keep_session = current.session.as_ref().is_some_and(|s| s.lane == lane);
+            tx.execute(
+                "UPDATE conversations SET top_trust = ?2, lane = ?3,
+                   session = CASE WHEN ?4 THEN session ELSE NULL END,
+                   state = CASE WHEN state = 'running' THEN 'running' ELSE 'waiting' END,
+                   due_at = ?5
+                 WHERE key = ?1",
+                params![
+                    key,
+                    name(&top_trust)?,
+                    name(&lane)?,
+                    keep_session,
+                    ts(due_at)
+                ],
+            )?;
+        }
+        Ok(Some(Event::from_new(id, event, status)))
+    }
+
     fn has_event_in(&self, conn: &Connection, key: &EventKey) -> Result<bool, StoreError> {
         Ok(conn
             .query_row("SELECT 1 FROM events WHERE key = ?1", [&key.0], |_| Ok(()))
@@ -1234,6 +1304,19 @@ mod tests {
             .insert_event(e, EventStatus::New, at(due))
             .unwrap()
             .expect("new key")
+    }
+
+    /// The owner's "do it" for `conversation`, as the daemon builds it.
+    fn promote_event(key: &str, conversation: ConversationKey, seconds: i64) -> NewEvent {
+        NewEvent {
+            payload: EventPayload::Promote(OwnerDm {
+                channel: "D1".into(),
+                ts: format!("{seconds}.000200"),
+                text: "do it".into(),
+                command: None,
+            }),
+            ..event(key, conversation, Trust::Owner, seconds)
+        }
     }
 
     fn skip(store: &SqliteStore, e: NewEvent, due: i64) -> Event {
@@ -1644,7 +1727,10 @@ mod tests {
             event("promoted", thread("5.0"), Trust::Other, 0),
             50,
         );
-        store.promote(&thread("5.0")).unwrap();
+        store
+            .promote(promote_event("do-it", thread("5.0"), 50), at(50))
+            .unwrap()
+            .expect("promoted");
 
         let order: Vec<ConversationKey> = std::iter::from_fn(|| store.claim_next(at(100)).unwrap())
             .map(|item| item.conversation.key)
@@ -1979,19 +2065,29 @@ mod tests {
     #[test]
     fn promote_moves_research_work_to_the_owner_lane_and_drops_its_session() {
         let store = mem();
-        add(&store, event("a", thread("1.0"), Trust::Other, 0), 0);
+        let a = add(&store, event("a", thread("1.0"), Trust::Other, 0), 0);
+        let item = store.claim_next(at(0)).unwrap().unwrap();
+        store
+            .finish_work(&thread("1.0"), &[a.id], EventStatus::Done, None)
+            .unwrap();
+        assert!(!item.is_promoted());
         store
             .set_session(&thread("1.0"), Some(&session(Lane::Research)))
             .unwrap();
-        store.promote(&thread("1.0")).unwrap();
+
+        let promote = store
+            .promote(promote_event("do-it", thread("1.0"), 10), at(10))
+            .unwrap()
+            .expect("promoted");
         let c = conv(&store, &thread("1.0"));
         assert_eq!(c.lane, Lane::Owner);
         assert!(c.promoted);
         assert_eq!(c.session, None);
+        assert_eq!(c.state, ConversationState::Waiting);
         assert_eq!(
             c.top_trust,
             Trust::Other,
-            "promotion does not change who wrote it"
+            "the owner's do it does not change who wrote the conversation"
         );
 
         // A research session finishing after the promotion cannot attach itself.
@@ -2000,21 +2096,172 @@ mod tests {
             .unwrap();
         assert_eq!(conv(&store, &thread("1.0")).session, None);
 
-        // Later messages from others keep the promoted lane and its owner session.
-        let owner = session(Lane::Owner);
-        store.set_session(&thread("1.0"), Some(&owner)).unwrap();
-        add(&store, event("b", thread("1.0"), Trust::Trusted, 5), 5);
-        let c = conv(&store, &thread("1.0"));
-        assert_eq!(c.lane, Lane::Owner);
-        assert_eq!(c.session, Some(owner.clone()));
+        // A second "do it" while the first waits changes nothing.
+        assert!(
+            store
+                .promote(promote_event("do-it-2", thread("1.0"), 11), at(11))
+                .unwrap()
+                .is_none()
+        );
 
         // An owner DM is already in the owner lane: promote leaves it and its session alone.
         add(&store, event("d", dm("D1", "1.0"), Trust::Owner, 0), 0);
+        let owner = session(Lane::Owner);
         store.set_session(&dm("D1", "1.0"), Some(&owner)).unwrap();
-        store.promote(&dm("D1", "1.0")).unwrap();
+        assert!(
+            store
+                .promote(promote_event("do-it-dm", dm("D1", "1.0"), 12), at(12))
+                .unwrap()
+                .is_none()
+        );
         let d = conv(&store, &dm("D1", "1.0"));
         assert!(!d.promoted);
         assert_eq!(d.session, Some(owner));
+        // Only a promote event promotes.
+        assert!(
+            store
+                .promote(
+                    event("not-a-promotion", thread("1.0"), Trust::Other, 13),
+                    at(13)
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(promote.trust, Trust::Owner);
+    }
+
+    #[test]
+    fn a_promotion_covers_one_unit_of_work() {
+        let store = mem();
+        add(&store, event("a", thread("1.0"), Trust::Other, 0), 0);
+        let first = store.claim_next(at(0)).unwrap().unwrap();
+        let ids: Vec<RowId> = first.events.iter().map(|e| e.id).collect();
+        store
+            .finish_work(&thread("1.0"), &ids, EventStatus::Done, None)
+            .unwrap();
+        store
+            .promote(promote_event("do-it", thread("1.0"), 10), at(10))
+            .unwrap()
+            .expect("promoted");
+
+        // The promoted run holds the promote event.
+        let run = store.claim_next(at(10)).unwrap().unwrap();
+        assert!(run.is_promoted());
+        assert_eq!(run.conversation.lane, Lane::Owner);
+        let run_ids: Vec<RowId> = run.events.iter().map(|e| e.id).collect();
+
+        // A transient failure puts the promote event back, so the retry is still promoted.
+        store.retry_work(&thread("1.0"), &run_ids, at(20)).unwrap();
+        assert!(conv(&store, &thread("1.0")).promoted);
+        let run = store.claim_next(at(20)).unwrap().unwrap();
+        assert!(run.is_promoted());
+        let run_ids: Vec<RowId> = run.events.iter().map(|e| e.id).collect();
+
+        // The promoted run stores its owner lane session, and someone writes again meanwhile.
+        store
+            .set_session(&thread("1.0"), Some(&session(Lane::Owner)))
+            .unwrap();
+        add(&store, event("b", thread("1.0"), Trust::Other, 25), 25);
+        assert_eq!(conv(&store, &thread("1.0")).lane, Lane::Owner);
+
+        // When the promoted run ends, the conversation goes back to the research lane and the
+        // owner lane session is dropped.
+        store
+            .finish_work(&thread("1.0"), &run_ids, EventStatus::Done, None)
+            .unwrap();
+        let c = conv(&store, &thread("1.0"));
+        assert!(!c.promoted);
+        assert_eq!(c.lane, Lane::Research);
+        assert_eq!(c.session, None);
+        assert_eq!(c.top_trust, Trust::Other);
+        assert_eq!(c.state, ConversationState::Waiting);
+
+        // The later message runs in the research lane, without the owner's say.
+        let later = store.claim_next(at(30)).unwrap().unwrap();
+        assert!(!later.is_promoted());
+        assert_eq!(later.conversation.lane, Lane::Research);
+        assert_eq!(
+            later
+                .events
+                .iter()
+                .map(|e| e.key.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b"]
+        );
+        let later_ids: Vec<RowId> = later.events.iter().map(|e| e.id).collect();
+        store
+            .finish_work(&thread("1.0"), &later_ids, EventStatus::Done, None)
+            .unwrap();
+
+        // The owner can promote again, and a failed promoted run also ends the promotion.
+        store
+            .promote(promote_event("do-it-again", thread("1.0"), 40), at(40))
+            .unwrap()
+            .expect("promoted again");
+        let run = store.claim_next(at(40)).unwrap().unwrap();
+        let run_ids: Vec<RowId> = run.events.iter().map(|e| e.id).collect();
+        store
+            .finish_work(&thread("1.0"), &run_ids, EventStatus::Failed, Some("boom"))
+            .unwrap();
+        let c = conv(&store, &thread("1.0"));
+        assert!(!c.promoted);
+        assert_eq!(c.lane, Lane::Research);
+    }
+
+    #[test]
+    fn an_interrupted_promotion_ends_when_its_event_fails_and_survives_a_requeue() {
+        let store = mem();
+        add(&store, event("a", thread("1.0"), Trust::Other, 0), 0);
+        let first = store.claim_next(at(0)).unwrap().unwrap();
+        let ids: Vec<RowId> = first.events.iter().map(|e| e.id).collect();
+        store
+            .finish_work(&thread("1.0"), &ids, EventStatus::Done, None)
+            .unwrap();
+        store
+            .promote(promote_event("do-it", thread("1.0"), 10), at(10))
+            .unwrap()
+            .expect("promoted");
+        store.claim_next(at(10)).unwrap().unwrap();
+
+        // Interrupted before any proposal: the promote event is requeued and stays promoted.
+        store.recover_interrupted(at(20)).unwrap();
+        let c = conv(&store, &thread("1.0"));
+        assert!(c.promoted);
+        assert_eq!(c.lane, Lane::Owner);
+
+        // Interrupted after it made proposals: the event fails, and so the promotion ends.
+        let run = store.claim_next(at(20)).unwrap().unwrap();
+        let promote = run.events.iter().find(|e| e.key.0 == "do-it").unwrap();
+        store
+            .insert_proposal(proposal(
+                thread("1.0"),
+                Uuid::new_v4(),
+                vec![promote.id],
+                PolicyDecision::Ask,
+            ))
+            .unwrap();
+        store.recover_interrupted(at(30)).unwrap();
+        let c = conv(&store, &thread("1.0"));
+        assert!(!c.promoted);
+        assert_eq!(c.lane, Lane::Research);
+    }
+
+    #[test]
+    fn least_trusted_author_ignores_the_promotion_and_prefers_the_newest() {
+        let store = mem();
+        assert_eq!(store.least_trusted_author(&thread("1.0")).unwrap(), None);
+        add(&store, event("t", thread("1.0"), Trust::Trusted, 0), 0);
+        add(&store, event("o1", thread("1.0"), Trust::Other, 1), 1);
+        add(&store, event("o2", thread("1.0"), Trust::Other, 2), 2);
+        add(&store, event("t2", thread("1.0"), Trust::Trusted, 3), 3);
+        let author = store.least_trusted_author(&thread("1.0")).unwrap().unwrap();
+        assert_eq!(author.key.0, "o2");
+        store
+            .promote(promote_event("do-it", thread("1.0"), 4), at(4))
+            .unwrap()
+            .expect("promoted");
+        let author = store.least_trusted_author(&thread("1.0")).unwrap().unwrap();
+        assert_eq!(author.key.0, "o2", "the owner's do it is never the author");
     }
 
     #[test]

@@ -248,6 +248,21 @@ pub trait Store {
         limit: usize,
     ) -> Result<Vec<Event>, StoreError>;
 
+    /// The event of this conversation whose sender is the least trusted, the newest among equals,
+    /// in any status. Promote events do not count, because they carry the owner's "do it", not
+    /// the conversation's content. A promoted run is judged by this author's tier.
+    fn least_trusted_author(
+        &self,
+        conversation: &ConversationKey,
+    ) -> Result<Option<Event>, StoreError> {
+        let events = self.recent_events(conversation, usize::MAX)?;
+        Ok(events
+            .into_iter()
+            .filter(|e| !matches!(e.payload, EventPayload::Promote(_)))
+            // `max_by_key` keeps the last of equal elements, and the newest event comes last.
+            .max_by_key(|e| e.trust.priority()))
+    }
+
     // Conversations
 
     fn conversation(&self, key: &ConversationKey) -> Result<Option<Conversation>, StoreError>;
@@ -265,9 +280,18 @@ pub trait Store {
         session: Option<&SessionRef>,
     ) -> Result<(), StoreError>;
 
-    /// Moves a research lane conversation to the owner lane. Its session is cleared, because a
-    /// session never changes lanes.
-    fn promote(&self, key: &ConversationKey) -> Result<(), StoreError>;
+    /// The owner's "do it": stores `event` (a `EventPayload::Promote`) as `New`, due at `due_at`,
+    /// and moves its conversation to the owner lane, in one transaction. The session is cleared,
+    /// because a session never changes lanes. The promote event does not raise the conversation's
+    /// top trust.
+    ///
+    /// Only a conversation in the research lane is promoted. Returns `None`, and changes nothing,
+    /// when the conversation does not exist, is not in the research lane, or the event key exists.
+    ///
+    /// The promotion covers one unit of work: when the run that holds the promote event ends
+    /// (`finish_work`, or `recover_interrupted` failing it), the conversation goes back to the
+    /// lane of its top trust and its owner lane session is dropped.
+    fn promote(&self, event: NewEvent, due_at: Timestamp) -> Result<Option<Event>, StoreError>;
 
     /// Remembers the one card of this conversation in the owner's DM.
     fn set_card(&self, key: &ConversationKey, card: &MessageRef) -> Result<(), StoreError>;
