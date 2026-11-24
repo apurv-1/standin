@@ -31,6 +31,8 @@
 //! 4. the model's `ask_owner` flag and open questions turn `auto` into `ask`,
 //! 5. a confidence below `AUTO_MIN_CONFIDENCE` turns `auto` into `ask`.
 //!
+//! Steps 4 and 5 skip an answer in the owner's DM, which already is the owner's look.
+//!
 //! The hard floors (Slack posts as the owner stay `ask`, refused kinds stay refused, the research
 //! lane never pushes or opens an MR) are applied after the overrides, so no config can lower them.
 
@@ -217,14 +219,17 @@ impl Policy {
                 trust_word(trust)
             ));
         }
-        if draft.ask_owner {
+        // The model's doubt guards what goes out to other people. An answer in the owner's DM
+        // already is the owner's look, and its open questions are posted with it.
+        let doubt_applies = action != ActionKind::DmOwner;
+        if doubt_applies && draft.ask_owner {
             tighten("the model asked for your look before this goes out".to_owned());
         }
-        if draft.questions.iter().any(|q| !q.trim().is_empty()) {
+        if doubt_applies && draft.questions.iter().any(|q| !q.trim().is_empty()) {
             tighten("the run has open questions for you".to_owned());
         }
         // NaN is not a confidence, so it fails this check too.
-        if draft.confidence.is_nan() || draft.confidence < AUTO_MIN_CONFIDENCE {
+        if doubt_applies && (draft.confidence.is_nan() || draft.confidence < AUTO_MIN_CONFIDENCE) {
             tighten(format!(
                 "confidence {:.2} is below {AUTO_MIN_CONFIDENCE}",
                 draft.confidence
@@ -690,6 +695,20 @@ mod tests {
             assert_eq!(verdict.decision, Ask, "{confidence}");
         }
 
+        // An answer to the owner goes out with its questions, whatever the model's doubt.
+        let answer = ProposalDraft {
+            questions: vec!["which repo?".into()],
+            ask_owner: true,
+            confidence: 0.1,
+            ..valid(DmOwner)
+        };
+        assert_eq!(
+            policy
+                .decide(&answer, Lane::Owner, Trust::Owner, true)
+                .decision,
+            Auto
+        );
+
         // A model that claims no doubt cannot loosen anything.
         let slack = valid(SlackReply);
         assert_eq!(
@@ -712,7 +731,8 @@ mod tests {
     }
 
     #[test]
-    fn dm_answers_ask_when_the_model_is_unsure() {
+    fn dm_answers_go_out_even_when_the_model_is_unsure() {
+        // Approving an answer card would only post the same text in the same DM.
         let policy = Policy::default();
         let unsure = ProposalDraft {
             confidence: 0.2,
@@ -722,7 +742,7 @@ mod tests {
             policy
                 .decide(&unsure, Lane::Research, Trust::Other, false)
                 .decision,
-            Ask
+            Auto
         );
         assert_eq!(
             policy

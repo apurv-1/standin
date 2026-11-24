@@ -192,6 +192,7 @@ Each proposal names an action kind, a target, the text or change, a confidence f
 
 The policy table maps action kind, lane and tier to `auto`, `ask` or `refuse`.
 A model's output can only make a decision stricter.
+An answer in the owner's DM is the exception: it goes out at once with its open questions, because a card for it would only post the same text in the same DM.
 
 | Action | Default |
 | --- | --- |

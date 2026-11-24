@@ -197,7 +197,22 @@ impl Executor {
                 "an answer to the owner must go to the owner's DM".into(),
             ));
         }
-        let text = escape_mrkdwn(&require_text(proposal)?);
+        let mut text = escape_mrkdwn(&require_text(proposal)?);
+        // An answer with open questions goes out without a card, so the questions ride along.
+        let questions: Vec<&str> = proposal
+            .draft
+            .questions
+            .iter()
+            .map(|q| q.trim())
+            .filter(|q| !q.is_empty())
+            .collect();
+        if !questions.is_empty() {
+            text.push_str("\n\n");
+            for question in questions {
+                text.push_str(&format!("- {}\n", escape_mrkdwn(question)));
+            }
+            text.truncate(text.trim_end().len());
+        }
         let owner = self.slack.auth_test(SlackIdentity::Owner).await?;
         let channel = self.slack.open_dm(&owner.user_id).await?;
         let message = OutgoingMessage {
@@ -985,6 +1000,16 @@ mod tests {
             Some("hi"),
         );
         r.exec.execute(&p, &tap()).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dm_answer_carries_its_open_questions() {
+        let r = rig(FakeGitlab::default());
+        let mut dm = proposal(ActionKind::DmOwner, ActionTarget::OwnerDm, Some("Here."));
+        dm.decision = PolicyDecision::Auto;
+        dm.draft.questions = vec!["which repo?".into(), "  ".into()];
+        r.exec.execute(&dm, &Approver::Policy).await.unwrap();
+        assert_eq!(r.slack.posts.borrow()[0].1.text, "Here.\n\n- which repo?");
     }
 
     #[tokio::test(flavor = "current_thread")]
