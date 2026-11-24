@@ -8,30 +8,42 @@
 //!   --json-schema <schema> --max-budget-usd <usd>`, plus `--resume <id>` for a resumed session.
 //!   Sessions persist (no `--no-session-persistence`), because resuming needs them.
 //! - Owner lane adds `--settings <json>` that turns on the sandbox with writes allowed only in the
-//!   cwd, `--allowedTools` and `--disallowedTools` from the grant, and
-//!   `--permission-mode acceptEdits`.
+//!   cwd, `--permission-mode acceptEdits`, and `--allowedTools` and `--disallowedTools` from the
+//!   grant.
 //! - Research lane adds `--setting-sources "" --strict-mcp-config --tools ""
-//!   --mcp-config <file> --allowedTools mcp__standin__*`.
+//!   --mcp-config <file> --allowedTools <each bridge tool>`.
 //! - The prompt goes in on stdin, never in argv.
 //! - The environment is scrubbed: only `ENV_ALLOWLIST` variables pass, so no Slack or GitLab token
 //!   reaches a child. `STANDIN_CLAUDE_BIN` overrides the binary for tests and development.
+//! - The child leads its own process group, so the shell commands, subagents and MCP servers it
+//!   starts are stopped with it.
 //! - Output is read line by line: the init line, assistant tool uses (recorded as
 //!   `ToolCallRecord`s), and the final `result` line with `session_id`, `total_cost_usd`,
-//!   `num_turns`, `is_error` and `structured_output`. stdout and stderr are capped at
-//!   `MAX_OUTPUT_BYTES`.
-//! - Timeout or drop of the future: SIGTERM, then SIGKILL after `KILL_GRACE`. The child is spawned
-//!   with `kill_on_drop`.
+//!   `num_turns`, `is_error` and `structured_output`. stdout stops being parsed after
+//!   `MAX_OUTPUT_BYTES`, and only the last `STDERR_TAIL_BYTES` of stderr are kept.
+//! - The init line is checked against the grant before the model gets far. A run whose tools are
+//!   wider than the grant (a write connector that appeared after the startup probe, or anything
+//!   other than the bridge in the research lane) is stopped at once. So is a research run whose
+//!   bridge did not connect, because it could not do any research.
+//! - Timeout or drop of the future: SIGTERM to the group, then SIGKILL after `KILL_GRACE`.
 //! - Failures map to `HarnessError`; a failed run still reports the cost it used.
 //! - A resume of an unknown session maps to `HarnessError::SessionGone`, so the caller starts a
 //!   fresh session with a new context pack.
 
-#![allow(unused_variables, dead_code)] // Stubs: remove once implemented.
-
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsString;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
-use crate::model::{HarnessKind, RunRequest, RunResult, ToolCallRecord};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+
+use super::tools::{init_from_value, is_connector_tool, is_read_tool};
+use crate::bridge::SERVER_NAME;
+use crate::model::{BridgeTool, HarnessKind, RunRequest, RunResult, ToolCallRecord, ToolGrant};
 use crate::traits::{Harness, HarnessError, HarnessInit, LocalFuture};
 
 /// Overrides the `claude` binary.
@@ -40,6 +52,23 @@ pub const BIN_ENV: &str = "STANDIN_CLAUDE_BIN";
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
 /// Caps captured output, so a runaway child cannot fill memory.
 pub const MAX_OUTPUT_BYTES: usize = 20 * 1024 * 1024;
+/// How much of the end of stderr is kept for error messages.
+pub const STDERR_TAIL_BYTES: usize = 16 * 1024;
+/// How long `probe` waits for the init line.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
+/// After the child exits, how long to wait for its pipes to close. A grandchild that keeps them
+/// open must not hold the run.
+const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
+/// Error text is cut to this many characters, from the end.
+const TAIL_CHARS: usize = 500;
+/// Built-in tools Claude Code may list in a research run even with `--tools ""`: the one that
+/// returns `--json-schema` output, and the read-only MCP resource tools it adds when an MCP server
+/// is configured. None of them can write.
+const RESEARCH_EXTRA_TOOLS: &[&str] = &[
+    "StructuredOutput",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+];
 /// Variables that pass into a child. Everything else is dropped.
 pub const ENV_ALLOWLIST: &[&str] = &[
     "HOME",
@@ -62,13 +91,50 @@ pub struct ClaudeHarness {
     pub bin: PathBuf,
     /// The scrubbed environment every child gets.
     pub env: Vec<(OsString, OsString)>,
+    /// Time between SIGTERM and SIGKILL. `KILL_GRACE` outside tests.
+    pub kill_grace: Duration,
 }
 
 impl ClaudeHarness {
+    pub fn new(bin: PathBuf, env: Vec<(OsString, OsString)>) -> ClaudeHarness {
+        ClaudeHarness {
+            bin,
+            env,
+            kill_grace: KILL_GRACE,
+        }
+    }
+
     /// Finds the binary (`STANDIN_CLAUDE_BIN` or `claude` on `PATH`) and scrubs the current
     /// environment.
     pub fn from_env() -> ClaudeHarness {
-        todo!()
+        let bin = std::env::var_os(BIN_ENV)
+            .filter(|bin| !bin.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("claude"));
+        ClaudeHarness::new(bin, scrub_env(std::env::vars_os()))
+    }
+
+    fn command(&self, args: &[String], cwd: &Path) -> Command {
+        let mut command = Command::new(&self.bin);
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // The child leads a new process group, so the whole tree can be signalled at once.
+            .process_group(0);
+        command
+    }
+
+    fn spawn(&self, args: &[String], cwd: &Path) -> Result<GroupGuard, HarnessError> {
+        let child = self
+            .command(args, cwd)
+            .spawn()
+            .map_err(|err| HarnessError::Spawn(format!("{}: {err}", self.bin.to_string_lossy())))?;
+        Ok(GroupGuard::new(child, self.kill_grace))
     }
 }
 
@@ -78,14 +144,124 @@ pub fn scrub_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsStr
         .collect()
 }
 
+/// The full tool names of the bridge, as `--allowedTools` lists them for the research lane.
+pub fn bridge_tool_names() -> Vec<String> {
+    BridgeTool::ALL
+        .iter()
+        .map(|tool| format!("mcp__{SERVER_NAME}__{}", tool.name()))
+        .collect()
+}
+
 /// The full argument list for a run. The prompt is not in it.
+///
+/// List flags get one comma-separated value, so a variadic flag can never swallow the next one.
 pub fn build_args(request: &RunRequest) -> Vec<String> {
-    todo!()
+    let mut args: Vec<String> = vec![
+        "-p".into(),
+        "--model".into(),
+        request.model.model.clone(),
+        "--effort".into(),
+        request.model.effort.as_arg().into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--json-schema".into(),
+        request.output_schema.to_string(),
+        "--max-budget-usd".into(),
+        format_usd(request.budget_usd),
+    ];
+    if let Some(session) = &request.resume {
+        args.push("--resume".into());
+        args.push(session.clone());
+    }
+    match &request.grant {
+        ToolGrant::Owner {
+            allowed_tools,
+            disallowed_tools,
+            writable_dir,
+        } => {
+            args.push("--settings".into());
+            args.push(sandbox_settings(writable_dir).to_string());
+            args.push("--permission-mode".into());
+            args.push("acceptEdits".into());
+            if !allowed_tools.is_empty() {
+                args.push("--allowedTools".into());
+                args.push(allowed_tools.join(","));
+            }
+            if !disallowed_tools.is_empty() {
+                args.push("--disallowedTools".into());
+                args.push(disallowed_tools.join(","));
+            }
+        }
+        ToolGrant::Research { mcp_config } => {
+            args.extend([
+                "--setting-sources".into(),
+                String::new(),
+                "--strict-mcp-config".into(),
+                "--tools".into(),
+                String::new(),
+                "--mcp-config".into(),
+                mcp_config.to_string_lossy().into_owned(),
+                "--allowedTools".into(),
+                bridge_tool_names().join(","),
+            ]);
+        }
+    }
+    args
+}
+
+/// The arguments for `probe`: the owner's setup, no tools needed, no session left behind.
+pub fn probe_args() -> Vec<String> {
+    [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--max-turns",
+        "1",
+        "--no-session-persistence",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect()
+}
+
+/// A budget as the CLI reads it: plain decimal, never exponent notation, never negative.
+fn format_usd(usd: f64) -> String {
+    let usd = if usd.is_finite() && usd > 0.0 {
+        usd
+    } else {
+        0.0
+    };
+    let text = format!("{usd:.4}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() {
+        "0".to_owned()
+    } else {
+        text.to_owned()
+    }
 }
 
 /// The `--settings` JSON for the owner lane: sandbox on, writes only inside `writable_dir`.
+///
+/// Claude Code's sandbox lets the shell write only inside the working directory, and the run's
+/// working directory is `writable_dir`. `allowUnsandboxedCommands: false` removes the escape hatch
+/// that would let a command ask to run outside the sandbox. File edits outside the working
+/// directory need a permission prompt, which a headless run cannot show, so they are refused.
+/// `writable_dir` is part of the signature so the settings can name it if the CLI ever needs that.
 pub fn sandbox_settings(writable_dir: &Path) -> serde_json::Value {
-    todo!()
+    let _ = writable_dir;
+    serde_json::json!({
+        "sandbox": {
+            "enabled": true,
+            "autoAllowBashIfSandboxed": true,
+            "allowUnsandboxedCommands": false,
+        },
+        "permissions": {
+            "defaultMode": "acceptEdits",
+            "additionalDirectories": [],
+        },
+    })
 }
 
 /// What the stream told us so far.
@@ -95,11 +271,96 @@ pub struct StreamState {
     pub tool_calls: Vec<ToolCallRecord>,
     /// The parsed final `result` line.
     pub result: Option<serde_json::Value>,
+    /// Session id from the first line that carried one, in case the run dies before `result`.
+    pub session_id: Option<String>,
+    /// Tool use ids to their index in `tool_calls`, to mark failed calls from tool results.
+    pub tool_use_ids: HashMap<String, usize>,
 }
 
 /// Feeds one stdout line into the state. Lines that are not JSON are ignored.
 pub fn feed_line(state: &mut StreamState, line: &str) {
-    todo!()
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return;
+    };
+    if state.session_id.is_none() {
+        if let Some(id) = value.get("session_id").and_then(|v| v.as_str()) {
+            state.session_id = Some(id.to_owned());
+        }
+    }
+    match value.get("type").and_then(|t| t.as_str()) {
+        Some("system") => {
+            if state.init.is_none() {
+                state.init = init_from_value(&value);
+            }
+        }
+        Some("assistant") => {
+            for item in content_items(&value) {
+                if item.get("type").and_then(|t| t.as_str()) != Some("tool_use") {
+                    continue;
+                }
+                let Some(name) = item.get("name").and_then(|n| n.as_str()) else {
+                    continue;
+                };
+                state.tool_calls.push(ToolCallRecord {
+                    name: name.to_owned(),
+                    input: item
+                        .get("input")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                    is_error: false,
+                });
+                if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
+                    state
+                        .tool_use_ids
+                        .insert(id.to_owned(), state.tool_calls.len() - 1);
+                }
+            }
+        }
+        Some("user") => {
+            for item in content_items(&value) {
+                if item.get("type").and_then(|t| t.as_str()) != Some("tool_result") {
+                    continue;
+                }
+                let failed = item.get("is_error").and_then(|e| e.as_bool()) == Some(true);
+                let index = item
+                    .get("tool_use_id")
+                    .and_then(|i| i.as_str())
+                    .and_then(|id| state.tool_use_ids.get(id));
+                if let (true, Some(&index)) = (failed, index) {
+                    if let Some(call) = state.tool_calls.get_mut(index) {
+                        call.is_error = true;
+                    }
+                }
+            }
+        }
+        // Only an object has a "type" field, so this is always an object.
+        Some("result") => state.result = Some(value),
+        _ => {}
+    }
+}
+
+fn content_items(value: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    value
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+}
+
+/// The last `TAIL_CHARS` characters of trimmed text.
+fn tail(text: &str) -> String {
+    let text = text.trim();
+    let count = text.chars().count();
+    text.chars()
+        .skip(count.saturating_sub(TAIL_CHARS))
+        .collect()
+}
+
+/// True when the CLI said it could not find the session to resume.
+fn says_session_gone(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.contains("no conversation found") || text.contains("session not found")
 }
 
 /// Turns the final state and exit code into the run's result or error.
@@ -110,7 +371,356 @@ pub fn finish(
     stderr_tail: &str,
     elapsed: Duration,
 ) -> Result<RunResult, HarnessError> {
-    todo!()
+    let result = state.result.unwrap_or(serde_json::Value::Null);
+    let cost_usd = result
+        .get("total_cost_usd")
+        .and_then(|c| c.as_f64())
+        .filter(|c| c.is_finite() && *c >= 0.0)
+        .unwrap_or(0.0);
+    let result_text = result.get("result").and_then(|r| r.as_str()).unwrap_or("");
+    let is_error = result.get("is_error").and_then(|e| e.as_bool()) == Some(true);
+    let reason = [
+        result.get("subtype").and_then(|s| s.as_str()).unwrap_or(""),
+        result
+            .get("terminal_reason")
+            .and_then(|s| s.as_str())
+            .unwrap_or(""),
+    ]
+    .join(" ");
+
+    let failed = exit_code != Some(0) || is_error;
+    if failed {
+        if let Some(session) = &request.resume {
+            if says_session_gone(stderr_tail) || says_session_gone(result_text) {
+                return Err(HarnessError::SessionGone(session.clone()));
+            }
+        }
+        if reason.contains("budget") {
+            return Err(HarnessError::Budget {
+                budget_usd: request.budget_usd,
+                cost_usd,
+            });
+        }
+        let detail = if !result_text.trim().is_empty() {
+            result_text
+        } else if !stderr_tail.trim().is_empty() {
+            stderr_tail
+        } else {
+            reason.trim()
+        };
+        return Err(HarnessError::Exit {
+            code: exit_code,
+            tail: tail(detail),
+            cost_usd,
+        });
+    }
+
+    if result.is_null() {
+        return Err(HarnessError::Output(
+            "the CLI exited without a result line".into(),
+        ));
+    }
+    let output = match result.get("structured_output") {
+        Some(output) if output.is_object() => output.clone(),
+        Some(serde_json::Value::Null) | None => {
+            return Err(HarnessError::Output(format!(
+                "no structured output: {}",
+                tail(result_text)
+            )));
+        }
+        Some(_) => {
+            return Err(HarnessError::Output(
+                "structured output is not a JSON object".into(),
+            ));
+        }
+    };
+    let session_id = result
+        .get("session_id")
+        .and_then(|s| s.as_str())
+        .map(str::to_owned)
+        .or(state.session_id)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HarnessError::Output("the result has no session id".into()))?;
+    let num_turns = result
+        .get("num_turns")
+        .and_then(|n| n.as_u64())
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        .unwrap_or(0);
+    Ok(RunResult {
+        run_id: request.run_id,
+        session_id,
+        output,
+        cost_usd,
+        duration: elapsed,
+        num_turns,
+        tool_calls: state.tool_calls,
+    })
+}
+
+/// Checks the tools the CLI announced against the grant. Returns why the run must stop, or `None`.
+pub fn check_init(grant: &ToolGrant, init: &HarnessInit) -> Option<String> {
+    match grant {
+        ToolGrant::Owner {
+            disallowed_tools, ..
+        } => {
+            let unexpected: Vec<&str> = init
+                .tools
+                .iter()
+                .filter(|tool| is_connector_tool(tool) && !is_read_tool(tool))
+                .filter(|tool| !disallowed_tools.contains(tool))
+                .map(String::as_str)
+                .collect();
+            if unexpected.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "connector tools that write appeared after the startup probe and are not \
+                     denied: {}. Restart standin so the probe sees them.",
+                    unexpected.join(", ")
+                ))
+            }
+        }
+        ToolGrant::Research { .. } => {
+            let bridge = bridge_tool_names();
+            let unexpected: Vec<&str> = init
+                .tools
+                .iter()
+                .filter(|tool| {
+                    !bridge.contains(tool) && !RESEARCH_EXTRA_TOOLS.contains(&tool.as_str())
+                })
+                .map(String::as_str)
+                .collect();
+            if !unexpected.is_empty() {
+                return Some(format!(
+                    "the research lane must only have bridge tools, but the CLI also offered: {}",
+                    unexpected.join(", ")
+                ));
+            }
+            let connected = init
+                .mcp_servers
+                .iter()
+                .any(|(name, status)| name == SERVER_NAME && status == "connected");
+            if connected {
+                None
+            } else {
+                let status = init
+                    .mcp_servers
+                    .iter()
+                    .find(|(name, _)| name == SERVER_NAME)
+                    .map(|(_, status)| status.as_str())
+                    .unwrap_or("missing");
+                Some(format!(
+                    "the standin bridge is not connected ({status}), so the run could not research"
+                ))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Child processes
+// ---------------------------------------------------------------------------------------------
+
+/// Sends `signal` to every process in group `pgid`, through `/bin/sh` so no unsafe code is needed.
+/// Returns the signalling process, which tokio reaps when it is dropped.
+fn signal_group(pgid: u32, signal: &str) -> std::io::Result<Child> {
+    Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"kill -s "$1" -- "-$2" 2>/dev/null; exit 0"#,
+            "sh",
+            signal,
+            &pgid.to_string(),
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+/// Sends SIGTERM to the group now and SIGKILL after `grace`, from a background shell that outlives
+/// this call. Used when the run future is dropped and cannot wait, so it uses std and needs no
+/// runtime. The outer shell exits at once and is waited for, so no zombie is left. A group id is
+/// not reused while any member lives, and the grace is short, so the late SIGKILL reaches only the
+/// run's own processes.
+fn stop_group_detached(pgid: u32, grace: Duration) -> std::io::Result<()> {
+    std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"( kill -s TERM -- "-$1"; sleep "$2"; kill -s KILL -- "-$1" ) >/dev/null 2>&1 &"#,
+            "sh",
+            &pgid.to_string(),
+            &format!("{:.3}", grace.as_secs_f64()),
+        ])
+        .env_clear()
+        .env("PATH", "/bin:/usr/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .status()
+        .map(|_| ())
+}
+
+/// Owns a child that leads its own process group. Dropping it stops the whole group: SIGTERM, then
+/// SIGKILL after the grace period.
+struct GroupGuard {
+    child: Child,
+    pgid: Option<u32>,
+    grace: Duration,
+    /// Set once the group is known to be handled, so drop does nothing.
+    done: bool,
+}
+
+impl GroupGuard {
+    fn new(child: Child, grace: Duration) -> GroupGuard {
+        let pgid = child.id();
+        GroupGuard {
+            child,
+            pgid,
+            grace,
+            done: false,
+        }
+    }
+
+    /// SIGTERM to the group, wait up to the grace period for the leader, then SIGKILL the group.
+    async fn stop(&mut self) {
+        if let Some(pgid) = self.pgid {
+            if let Ok(mut kill) = signal_group(pgid, "TERM") {
+                let _ = kill.wait().await;
+            }
+        }
+        let exited = tokio::time::timeout(self.grace, self.child.wait()).await;
+        if let Some(pgid) = self.pgid {
+            if let Ok(mut kill) = signal_group(pgid, "KILL") {
+                let _ = kill.wait().await;
+            }
+        }
+        if exited.is_err() {
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+        }
+        self.done = true;
+    }
+
+    /// After a normal exit of the leader, stops anything it left behind in its group.
+    fn sweep_leftovers(&mut self) {
+        if let Some(pgid) = self.pgid {
+            let _ = stop_group_detached(pgid, self.grace);
+        }
+        self.done = true;
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let stopped = match self.pgid {
+            Some(pgid) => stop_group_detached(pgid, self.grace).is_ok(),
+            None => false,
+        };
+        if !stopped {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+/// Writes the prompt and closes stdin. A child that exits without reading must not fail the run.
+async fn write_stdin(stdin: Option<ChildStdin>, prompt: &[u8]) {
+    if let Some(mut stdin) = stdin {
+        let _ = stdin.write_all(prompt).await;
+        let _ = stdin.shutdown().await;
+    }
+}
+
+/// Reads stdout line by line into `on_line` until EOF, or until `on_line` returns false. Bytes past
+/// `max_bytes` in total, or a line longer than that, are read and dropped so the child never
+/// blocks on a full pipe.
+async fn read_lines<R: AsyncRead + Unpin>(
+    reader: Option<R>,
+    max_bytes: usize,
+    mut on_line: impl FnMut(&str) -> bool,
+) {
+    let Some(mut reader) = reader else {
+        return;
+    };
+    let mut total = 0usize;
+    let mut line: Vec<u8> = Vec::new();
+    let mut overlong = false;
+    let mut listening = true;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if !listening {
+            continue;
+        }
+        for &byte in &chunk[..n] {
+            total += 1;
+            if total > max_bytes {
+                // Past the cap: keep draining the pipe, but parse nothing more.
+                listening = false;
+                line.clear();
+                break;
+            }
+            if byte == b'\n' {
+                if !overlong && !on_line(&String::from_utf8_lossy(&line)) {
+                    return;
+                }
+                line.clear();
+                overlong = false;
+            } else if !overlong {
+                if line.len() >= max_bytes {
+                    overlong = true;
+                    line.clear();
+                } else {
+                    line.push(byte);
+                }
+            }
+        }
+    }
+    if listening && !overlong && !line.is_empty() {
+        on_line(&String::from_utf8_lossy(&line));
+    }
+}
+
+/// Reads to EOF and keeps the last `keep` bytes.
+async fn read_tail<R: AsyncRead + Unpin>(reader: Option<R>, keep: usize) -> String {
+    let Some(mut reader) = reader else {
+        return String::new();
+    };
+    let mut kept: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                kept.extend_from_slice(&chunk[..n]);
+                if kept.len() > keep * 2 {
+                    kept.drain(..kept.len() - keep);
+                }
+            }
+        }
+    }
+    if kept.len() > keep {
+        kept.drain(..kept.len() - keep);
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+/// How a child run ended.
+enum Ended {
+    /// The leader exited.
+    Exited(Option<ExitStatus>),
+    /// The run hit its timeout.
+    TimedOut,
+    /// The init line showed tools wider than the grant, or a dead bridge.
+    Refused(String),
 }
 
 impl Harness for ClaudeHarness {
@@ -119,17 +729,173 @@ impl Harness for ClaudeHarness {
     }
 
     fn probe(&self, cwd: &Path) -> LocalFuture<'_, Result<HarnessInit, HarnessError>> {
-        todo!()
+        let cwd = cwd.to_path_buf();
+        Box::pin(async move {
+            let mut guard = self.spawn(&probe_args(), &cwd)?;
+            let stdin = guard.child.stdin.take();
+            let stdout = guard.child.stdout.take();
+            let stderr = guard.child.stderr.take();
+            let init: RefCell<Option<HarnessInit>> = RefCell::new(None);
+            let errors = RefCell::new(String::new());
+
+            let finished = {
+                let out = async {
+                    tokio::join!(
+                        write_stdin(stdin, b"Reply with OK."),
+                        read_lines(stdout, MAX_OUTPUT_BYTES, |line| {
+                            let parsed = super::tools::parse_init_line(line);
+                            let found = parsed.is_some();
+                            if found {
+                                *init.borrow_mut() = parsed;
+                            }
+                            !found
+                        }),
+                    )
+                };
+                let err = async {
+                    *errors.borrow_mut() = read_tail(stderr, STDERR_TAIL_BYTES).await;
+                };
+                tokio::time::timeout(PROBE_TIMEOUT, async {
+                    tokio::pin!(out);
+                    tokio::pin!(err);
+                    tokio::select! {
+                        _ = &mut out => {}
+                        _ = guard.child.wait() => {
+                            // The child may have printed its init line just before exiting.
+                            let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, &mut out).await;
+                        }
+                    }
+                    if init.borrow().is_none() {
+                        let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, &mut err).await;
+                    }
+                })
+                .await
+                .is_ok()
+            };
+            // Never let the probe reach a model call: stop the group as soon as init is read.
+            guard.stop().await;
+            if let Some(init) = init.into_inner() {
+                return Ok(init);
+            }
+            if !finished {
+                return Err(HarnessError::Timeout(PROBE_TIMEOUT));
+            }
+            Err(HarnessError::Spawn(format!(
+                "the CLI printed no init line: {}",
+                tail(&errors.into_inner())
+            )))
+        })
     }
 
     fn run(&self, request: RunRequest) -> LocalFuture<'_, Result<RunResult, HarnessError>> {
-        todo!()
+        Box::pin(async move {
+            let args = build_args(&request);
+            let started = Instant::now();
+            let mut guard = self.spawn(&args, &request.cwd)?;
+            let stdin = guard.child.stdin.take();
+            let stdout = guard.child.stdout.take();
+            let stderr = guard.child.stderr.take();
+
+            let state = RefCell::new(StreamState::default());
+            let refusal: RefCell<Option<String>> = RefCell::new(None);
+            let errors = RefCell::new(String::new());
+
+            let ended = {
+                let grant = &request.grant;
+                let out = async {
+                    tokio::join!(
+                        write_stdin(stdin, request.prompt.as_bytes()),
+                        read_lines(stdout, MAX_OUTPUT_BYTES, |line| {
+                            let mut state = state.borrow_mut();
+                            let had_init = state.init.is_some();
+                            feed_line(&mut state, line);
+                            if let (false, Some(init)) = (had_init, &state.init) {
+                                let why = check_init(grant, init);
+                                let stop = why.is_some();
+                                *refusal.borrow_mut() = why;
+                                return !stop;
+                            }
+                            true
+                        }),
+                    )
+                };
+                let err = async {
+                    *errors.borrow_mut() = read_tail(stderr, STDERR_TAIL_BYTES).await;
+                };
+                let waiting = async {
+                    tokio::pin!(out);
+                    tokio::pin!(err);
+                    let mut status: Option<Option<ExitStatus>> = None;
+                    let mut out_done = false;
+                    let mut err_done = false;
+                    loop {
+                        tokio::select! {
+                            done = guard.child.wait(), if status.is_none() => {
+                                status = Some(done.ok());
+                            }
+                            _ = &mut out, if !out_done => out_done = true,
+                            _ = &mut err, if !err_done => err_done = true,
+                        }
+                        if refusal.borrow().is_some() {
+                            return None;
+                        }
+                        if status.is_some() {
+                            break;
+                        }
+                    }
+                    // The leader exited. Give its pipes a moment to close, then stop waiting
+                    // for grandchildren that hold them open.
+                    let drain = async {
+                        if !out_done {
+                            (&mut out).await;
+                        }
+                        if !err_done {
+                            (&mut err).await;
+                        }
+                    };
+                    let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, drain).await;
+                    status
+                };
+                match tokio::time::timeout(request.timeout, waiting).await {
+                    Err(_) => Ended::TimedOut,
+                    Ok(None) => Ended::Refused(refusal.borrow().clone().unwrap_or_default()),
+                    Ok(Some(status)) => Ended::Exited(status),
+                }
+            };
+
+            match ended {
+                Ended::TimedOut => {
+                    guard.stop().await;
+                    Err(HarnessError::Timeout(request.timeout))
+                }
+                Ended::Refused(why) => {
+                    guard.stop().await;
+                    Err(HarnessError::Exit {
+                        code: None,
+                        tail: why,
+                        cost_usd: 0.0,
+                    })
+                }
+                Ended::Exited(status) => {
+                    guard.sweep_leftovers();
+                    let code = status.and_then(|s| s.code());
+                    finish(
+                        &request,
+                        state.into_inner(),
+                        code,
+                        &errors.into_inner(),
+                        started.elapsed(),
+                    )
+                }
+            }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{ConversationKey, Effort, Lane, ModelSpec};
 
     #[test]
     fn scrubbed_env_drops_tokens() {
@@ -137,9 +903,739 @@ mod tests {
             (OsString::from("HOME"), OsString::from("/Users/x")),
             (OsString::from("SLACK_BOT_TOKEN"), OsString::from("xoxb-1")),
             (OsString::from("GITLAB_TOKEN"), OsString::from("glpat-1")),
+            (OsString::from("ANTHROPIC_API_KEY"), OsString::from("sk-1")),
         ];
         let kept = scrub_env(vars.into_iter());
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].0, "HOME");
+    }
+
+    pub(super) fn owner_request() -> RunRequest {
+        RunRequest {
+            run_id: uuid::Uuid::nil(),
+            conversation: ConversationKey::MergeRequest {
+                project: "g/r".into(),
+                iid: 3,
+            },
+            lane: Lane::Owner,
+            model: ModelSpec {
+                model: "claude-opus-5-5".into(),
+                effort: Effort::Medium,
+            },
+            prompt: "the prompt; $(touch /nope) `id`".into(),
+            output_schema: serde_json::json!({"type": "object"}),
+            grant: ToolGrant::Owner {
+                allowed_tools: vec!["Bash".into(), "mcp__s__slack_read_thread".into()],
+                disallowed_tools: vec!["mcp__s__slack_send_message".into()],
+                writable_dir: PathBuf::from("/state/runs/r1"),
+            },
+            budget_usd: 5.0,
+            cwd: PathBuf::from("/state/runs/r1"),
+            resume: None,
+            timeout: Duration::from_secs(60),
+        }
+    }
+
+    pub(super) fn research_request() -> RunRequest {
+        RunRequest {
+            lane: Lane::Research,
+            grant: ToolGrant::Research {
+                mcp_config: PathBuf::from("/state/runs/r2/mcp.json"),
+            },
+            budget_usd: 1.5,
+            ..owner_request()
+        }
+    }
+
+    fn value_of<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        let at = args.iter().position(|a| a == flag)?;
+        args.get(at + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn args_carry_model_effort_schema_budget_and_never_the_prompt() {
+        let request = owner_request();
+        let args = build_args(&request);
+        assert_eq!(args[0], "-p");
+        assert_eq!(value_of(&args, "--model"), Some("claude-opus-5-5"));
+        assert_eq!(value_of(&args, "--effort"), Some("medium"));
+        assert_eq!(value_of(&args, "--output-format"), Some("stream-json"));
+        assert!(args.iter().any(|a| a == "--verbose"));
+        let schema: serde_json::Value =
+            serde_json::from_str(value_of(&args, "--json-schema").unwrap()).unwrap();
+        assert_eq!(schema, request.output_schema);
+        assert_eq!(value_of(&args, "--max-budget-usd"), Some("5"));
+        assert!(!args.iter().any(|a| a.contains("the prompt")));
+        assert!(!args.iter().any(|a| a == "--no-session-persistence"));
+        assert!(!args.iter().any(|a| a == "--resume"));
+    }
+
+    #[test]
+    fn owner_args_sandbox_the_shell_and_deny_write_connectors() {
+        let args = build_args(&owner_request());
+        let settings: serde_json::Value =
+            serde_json::from_str(value_of(&args, "--settings").unwrap()).unwrap();
+        assert_eq!(settings["sandbox"]["enabled"], true);
+        assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(value_of(&args, "--permission-mode"), Some("acceptEdits"));
+        assert_eq!(
+            value_of(&args, "--allowedTools"),
+            Some("Bash,mcp__s__slack_read_thread")
+        );
+        assert_eq!(
+            value_of(&args, "--disallowedTools"),
+            Some("mcp__s__slack_send_message")
+        );
+        for flag in [
+            "--setting-sources",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "--tools",
+        ] {
+            assert!(!args.iter().any(|a| a == flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn research_args_drop_owner_settings_and_grant_only_the_bridge() {
+        let args = build_args(&research_request());
+        assert_eq!(value_of(&args, "--setting-sources"), Some(""));
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        assert_eq!(value_of(&args, "--tools"), Some(""));
+        assert_eq!(
+            value_of(&args, "--mcp-config"),
+            Some("/state/runs/r2/mcp.json")
+        );
+        let allowed = value_of(&args, "--allowedTools").unwrap();
+        assert_eq!(allowed.split(',').count(), BridgeTool::ALL.len());
+        assert!(allowed.split(',').all(|t| t.starts_with("mcp__standin__")));
+        assert_eq!(value_of(&args, "--max-budget-usd"), Some("1.5"));
+        for flag in ["--settings", "--permission-mode", "--disallowedTools"] {
+            assert!(!args.iter().any(|a| a == flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn resume_names_the_session() {
+        let request = RunRequest {
+            resume: Some("sess-1".into()),
+            ..research_request()
+        };
+        assert_eq!(value_of(&build_args(&request), "--resume"), Some("sess-1"));
+    }
+
+    #[test]
+    fn owner_args_skip_empty_tool_lists() {
+        let mut request = owner_request();
+        request.grant = ToolGrant::Owner {
+            allowed_tools: vec!["Bash".into()],
+            disallowed_tools: vec![],
+            writable_dir: PathBuf::from("/w"),
+        };
+        let args = build_args(&request);
+        assert!(!args.iter().any(|a| a == "--disallowedTools"));
+    }
+
+    #[test]
+    fn budgets_are_plain_decimals() {
+        assert_eq!(format_usd(2.0), "2");
+        assert_eq!(format_usd(1.5), "1.5");
+        assert_eq!(format_usd(0.12345), "0.1235");
+        assert_eq!(format_usd(1e-9), "0");
+        assert_eq!(format_usd(-1.0), "0");
+        assert_eq!(format_usd(f64::NAN), "0");
+        assert_eq!(format_usd(1e21), "1000000000000000000000");
+    }
+
+    #[test]
+    fn sandbox_settings_limit_writes_to_the_directory() {
+        let settings = sandbox_settings(Path::new("/state/runs/r1"));
+        assert_eq!(settings["sandbox"]["enabled"], true);
+        assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], true);
+        assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(settings["permissions"]["defaultMode"], "acceptEdits");
+        // No deny rule: a deny would beat any allow and block edits in the run directory too.
+        assert!(settings["permissions"].get("deny").is_none());
+    }
+
+    fn fed(lines: &[&str]) -> StreamState {
+        let mut state = StreamState::default();
+        for line in lines {
+            feed_line(&mut state, line);
+        }
+        state
+    }
+
+    const INIT: &str = r#"{"type":"system","subtype":"init","session_id":"s1","tools":["Bash"],"mcp_servers":[],"model":"m"}"#;
+    const TOOL_USE: &str = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"/x"}}]}}"#;
+    const TOOL_RESULT: &str = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"no such file"}]}}"#;
+    const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":3,"result":"done","session_id":"s1","total_cost_usd":0.25,"structured_output":{"summary":"ok","proposals":[]}}"#;
+
+    #[test]
+    fn stream_lines_build_the_state() {
+        let state = fed(&[INIT, "not json", "", TOOL_USE, TOOL_RESULT, RESULT]);
+        assert_eq!(state.init.as_ref().unwrap().tools, ["Bash"]);
+        assert_eq!(state.session_id.as_deref(), Some("s1"));
+        assert_eq!(state.tool_calls.len(), 2);
+        assert_eq!(state.tool_calls[0].name, "Bash");
+        assert_eq!(state.tool_calls[0].input["command"], "ls");
+        assert!(!state.tool_calls[0].is_error);
+        assert!(state.tool_calls[1].is_error);
+        assert_eq!(state.result.as_ref().unwrap()["num_turns"], 3);
+    }
+
+    #[test]
+    fn a_good_result_finishes() {
+        let state = fed(&[INIT, TOOL_USE, RESULT]);
+        let done = finish(&owner_request(), state, Some(0), "", Duration::from_secs(2)).unwrap();
+        assert_eq!(done.session_id, "s1");
+        assert_eq!(done.cost_usd, 0.25);
+        assert_eq!(done.num_turns, 3);
+        assert_eq!(done.output["summary"], "ok");
+        assert_eq!(done.tool_calls.len(), 2);
+        assert_eq!(done.duration, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn is_error_fails_and_keeps_the_cost() {
+        let line = r#"{"type":"result","is_error":true,"result":"api down","total_cost_usd":0.5,"session_id":"s1"}"#;
+        let err = finish(&owner_request(), fed(&[line]), Some(0), "", Duration::ZERO).unwrap_err();
+        match err {
+            HarnessError::Exit { tail, cost_usd, .. } => {
+                assert_eq!(tail, "api down");
+                assert_eq!(cost_usd, 0.5);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn budget_stops_map_to_budget_errors() {
+        for line in [
+            r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"total_cost_usd":5.1}"#,
+            r#"{"type":"result","is_error":true,"terminal_reason":"max_budget","total_cost_usd":5.1}"#,
+        ] {
+            let err =
+                finish(&owner_request(), fed(&[line]), Some(1), "", Duration::ZERO).unwrap_err();
+            assert!(
+                matches!(err, HarnessError::Budget { budget_usd, cost_usd } if budget_usd == 5.0 && cost_usd == 5.1),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_zero_exit_reports_stderr() {
+        let err = finish(
+            &owner_request(),
+            StreamState::default(),
+            Some(3),
+            "not logged in\n",
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, HarnessError::Exit { code: Some(3), tail, cost_usd } if tail == "not logged in" && *cost_usd == 0.0),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_session_on_resume_is_session_gone() {
+        let request = RunRequest {
+            resume: Some("old".into()),
+            ..owner_request()
+        };
+        let err = finish(
+            &request,
+            StreamState::default(),
+            Some(1),
+            "No conversation found with session ID: old",
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HarnessError::SessionGone(id) if id == "old"));
+        // The same text without a resume is a plain failure.
+        let err = finish(
+            &owner_request(),
+            StreamState::default(),
+            Some(1),
+            "No conversation found with session ID: old",
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HarnessError::Exit { .. }));
+    }
+
+    #[test]
+    fn missing_or_bad_output_is_an_output_error() {
+        let cases = [
+            vec![],
+            vec![r#"{"type":"result","is_error":false,"result":"plain text","session_id":"s"}"#],
+            vec![r#"{"type":"result","is_error":false,"structured_output":null,"session_id":"s"}"#],
+            vec![r#"{"type":"result","is_error":false,"structured_output":[1],"session_id":"s"}"#],
+            vec![r#"{"type":"result","is_error":false,"structured_output":{}}"#],
+        ];
+        for lines in cases {
+            let err =
+                finish(&owner_request(), fed(&lines), Some(0), "", Duration::ZERO).unwrap_err();
+            assert!(matches!(err, HarnessError::Output(_)), "{lines:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn session_id_falls_back_to_earlier_lines() {
+        let line = r#"{"type":"result","is_error":false,"structured_output":{"a":1}}"#;
+        let done = finish(
+            &owner_request(),
+            fed(&[INIT, line]),
+            Some(0),
+            "",
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(done.session_id, "s1");
+    }
+
+    #[test]
+    fn long_errors_keep_their_end() {
+        let text = format!("{}END", "x".repeat(2000));
+        assert_eq!(tail(&text).chars().count(), TAIL_CHARS);
+        assert!(tail(&text).ends_with("END"));
+    }
+
+    fn init(tools: &[&str], servers: &[(&str, &str)]) -> HarnessInit {
+        HarnessInit {
+            tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+            mcp_servers: servers
+                .iter()
+                .map(|(n, s)| ((*n).to_owned(), (*s).to_owned()))
+                .collect(),
+            model: String::new(),
+        }
+    }
+
+    #[test]
+    fn owner_init_must_not_bring_new_write_connectors() {
+        let grant = owner_request().grant;
+        let ok = init(
+            &[
+                "Bash",
+                "mcp__s__slack_read_thread",
+                "mcp__s__slack_send_message",
+            ],
+            &[],
+        );
+        assert_eq!(check_init(&grant, &ok), None);
+        let bad = init(&["Bash", "mcp__new__post_message"], &[]);
+        assert!(
+            check_init(&grant, &bad)
+                .unwrap()
+                .contains("mcp__new__post_message")
+        );
+    }
+
+    #[test]
+    fn research_init_must_be_bridge_only_and_connected() {
+        let grant = research_request().grant;
+        let names = bridge_tool_names();
+        let mut tools: Vec<&str> = names.iter().map(String::as_str).collect();
+        tools.extend(RESEARCH_EXTRA_TOOLS);
+        assert_eq!(
+            check_init(&grant, &init(&tools, &[("standin", "connected")])),
+            None
+        );
+        assert!(
+            check_init(&grant, &init(&tools, &[("standin", "failed")]))
+                .unwrap()
+                .contains("failed")
+        );
+        assert!(
+            check_init(&grant, &init(&tools, &[]))
+                .unwrap()
+                .contains("missing")
+        );
+        tools.push("Bash");
+        assert!(
+            check_init(&grant, &init(&tools, &[("standin", "connected")]))
+                .unwrap()
+                .contains("Bash")
+        );
+    }
+}
+
+/// Runs against a fake `claude`: a shell script in a temp dir, as v1's `test/agent.test.ts` did
+/// with node scripts. No test starts the real CLI.
+#[cfg(test)]
+mod process_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    use super::tests::{owner_request, research_request};
+    use super::*;
+
+    const INIT_LINE: &str = r#"{"type":"system","subtype":"init","session_id":"s1","tools":["Bash","Read"],"mcp_servers":[],"model":"m"}"#;
+    const RESULT_LINE: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"done","session_id":"s1","total_cost_usd":0.25,"structured_output":{"summary":"ok","proposals":[]}}"#;
+
+    struct Fake {
+        dir: tempfile::TempDir,
+        harness: ClaudeHarness,
+    }
+
+    impl Fake {
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.path(name)).unwrap_or_default()
+        }
+    }
+
+    /// Writes an executable stand-in for the claude CLI. `$D` in the body is the temp dir.
+    fn fake(body: &str) -> Fake {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        let script = format!("#!/bin/sh\nD='{}'\n{body}\n", dir.path().to_string_lossy());
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = vec![
+            (OsString::from("PATH"), OsString::from("/bin:/usr/bin")),
+            (OsString::from("HOME"), dir.path().as_os_str().to_owned()),
+        ];
+        let mut harness = ClaudeHarness::new(bin, env);
+        harness.kill_grace = Duration::from_millis(300);
+        Fake { dir, harness }
+    }
+
+    fn request_in(fake: &Fake, base: RunRequest) -> RunRequest {
+        RunRequest {
+            cwd: fake.dir.path().to_path_buf(),
+            ..base
+        }
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Waits up to two seconds for a process to be gone.
+    async fn gone(pid: &str) -> bool {
+        for _ in 0..40 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    async fn wait_for_file(path: &Path) {
+        for _ in 0..200 {
+            if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{} never appeared", path.display());
+    }
+
+    #[tokio::test]
+    async fn a_run_sends_the_prompt_on_stdin_and_returns_the_result() {
+        let fake = fake(&format!(
+            r#"printf '%s\0' "$@" > "$D/args"
+cat > "$D/stdin"
+pwd > "$D/cwd"
+env > "$D/env"
+echo '{INIT_LINE}'
+echo 'not json'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"ls"}}}}]}}}}'
+echo '{RESULT_LINE}'"#
+        ));
+        let request = request_in(&fake, owner_request());
+        let done = fake.harness.run(request.clone()).await.unwrap();
+
+        assert_eq!(done.session_id, "s1");
+        assert_eq!(done.cost_usd, 0.25);
+        assert_eq!(done.num_turns, 2);
+        assert_eq!(done.output["summary"], "ok");
+        assert_eq!(done.tool_calls.len(), 1);
+        assert_eq!(done.tool_calls[0].name, "Bash");
+
+        let args: Vec<String> = fake
+            .read("args")
+            .split('\0')
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let expected: Vec<String> = build_args(&request)
+            .into_iter()
+            .filter(|a| !a.is_empty())
+            .collect();
+        assert_eq!(args, expected);
+        assert_eq!(fake.read("stdin"), request.prompt);
+        let cwd = std::fs::canonicalize(fake.read("cwd").trim()).unwrap();
+        assert_eq!(cwd, std::fs::canonicalize(fake.dir.path()).unwrap());
+        // Only the scrubbed environment reaches the child, not the test's own variables.
+        let env = fake.read("env");
+        assert!(env.contains("PATH=/bin:/usr/bin"));
+        assert!(!env.contains("CARGO"), "{env}");
+    }
+
+    #[tokio::test]
+    async fn research_args_reach_the_child_with_empty_values_intact() {
+        let fake = fake(&format!(
+            r#"printf '[%s]\n' "$@" > "$D/args"
+cat > /dev/null
+echo '{RESULT_LINE}'"#
+        ));
+        let request = request_in(&fake, research_request());
+        fake.harness.run(request).await.unwrap();
+        let args = fake.read("args");
+        assert!(args.contains("[--setting-sources]\n[]\n[--strict-mcp-config]"));
+        assert!(args.contains("[--tools]\n[]\n[--mcp-config]"));
+    }
+
+    #[tokio::test]
+    async fn is_error_fails_and_reports_the_cost() {
+        let fake = fake(
+            r#"echo '{"type":"result","is_error":true,"result":"api down","total_cost_usd":0.5,"session_id":"s"}'"#,
+        );
+        let err = fake
+            .harness
+            .run(request_in(&fake, owner_request()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, HarnessError::Exit { tail, cost_usd, .. } if tail == "api down" && *cost_usd == 0.5),
+            "{err:?}"
+        );
+        assert_eq!(err.cost_usd(), 0.5);
+    }
+
+    #[tokio::test]
+    async fn a_failed_exit_reports_stderr() {
+        let fake = fake("echo 'not logged in' >&2\nexit 3");
+        let err = fake
+            .harness
+            .run(request_in(&fake, owner_request()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, HarnessError::Exit { code: Some(3), tail, .. } if tail == "not logged in"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_session_is_session_gone() {
+        let fake = fake("echo 'No conversation found with session ID: old' >&2\nexit 1");
+        let request = RunRequest {
+            resume: Some("old".into()),
+            ..request_in(&fake, owner_request())
+        };
+        let err = fake.harness.run(request).await.unwrap_err();
+        assert!(matches!(err, HarnessError::SessionGone(id) if id == "old"));
+    }
+
+    #[tokio::test]
+    async fn plain_text_output_is_an_output_error() {
+        let fake = fake("echo 'Welcome to claude {'");
+        let err = fake
+            .harness
+            .run(request_in(&fake, owner_request()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HarnessError::Output(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_binary_is_a_spawn_error() {
+        let mut fake = fake("");
+        fake.harness.bin = fake.path("does-not-exist");
+        let err = fake
+            .harness
+            .run(request_in(&fake, owner_request()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HarnessError::Spawn(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_the_whole_process_group() {
+        let fake = fake(
+            r#"sleep 60 &
+echo $! > "$D/grandchild"
+echo $$ > "$D/pid"
+sleep 60"#,
+        );
+        let request = RunRequest {
+            timeout: Duration::from_millis(800),
+            ..request_in(&fake, owner_request())
+        };
+        let started = Instant::now();
+        let err = fake.harness.run(request).await.unwrap_err();
+        assert!(matches!(err, HarnessError::Timeout(_)), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(gone(&fake.read("pid")).await, "the child must be gone");
+        assert!(
+            gone(&fake.read("grandchild")).await,
+            "the grandchild must be gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_term_ignoring_child_is_killed_after_the_grace() {
+        let fake = fake(
+            r#"trap '' TERM
+echo $$ > "$D/pid"
+while :; do sleep 1; done"#,
+        );
+        let request = RunRequest {
+            timeout: Duration::from_millis(500),
+            ..request_in(&fake, owner_request())
+        };
+        let err = fake.harness.run(request).await.unwrap_err();
+        assert!(matches!(err, HarnessError::Timeout(_)));
+        assert!(gone(&fake.read("pid")).await);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_run_stops_the_child() {
+        let fake = fake(
+            r#"sleep 60 &
+echo $! > "$D/grandchild"
+echo $$ > "$D/pid"
+sleep 60"#,
+        );
+        let request = request_in(&fake, owner_request());
+        let pid_file = fake.path("pid");
+        tokio::select! {
+            _ = fake.harness.run(request) => panic!("the run must not finish"),
+            _ = wait_for_file(&pid_file) => {}
+        }
+        // The run future is dropped here, as the daemon does on shutdown.
+        assert!(gone(&fake.read("pid")).await, "the child must be gone");
+        assert!(gone(&fake.read("grandchild")).await);
+    }
+
+    #[tokio::test]
+    async fn a_grandchild_holding_stdout_does_not_hold_the_run() {
+        let fake = fake(&format!(
+            r#"sleep 30 &
+echo $! > "$D/grandchild"
+echo '{RESULT_LINE}'"#
+        ));
+        let started = Instant::now();
+        let done = fake
+            .harness
+            .run(request_in(&fake, owner_request()))
+            .await
+            .unwrap();
+        assert_eq!(done.session_id, "s1");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(gone(&fake.read("grandchild")).await, "leftovers are swept");
+    }
+
+    #[tokio::test]
+    async fn a_research_run_with_extra_tools_is_stopped_at_init() {
+        let fake = fake(
+            r#"echo $$ > "$D/pid"
+echo '{"type":"system","subtype":"init","session_id":"s1","tools":["Bash","mcp__standin__slack_search"],"mcp_servers":[{"name":"standin","status":"connected"}]}'
+sleep 60"#,
+        );
+        let started = Instant::now();
+        let err = fake
+            .harness
+            .run(request_in(&fake, research_request()))
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            matches!(&err, HarnessError::Exit { code: None, tail, .. } if tail.contains("Bash")),
+            "{err:?}"
+        );
+        assert!(gone(&fake.read("pid")).await);
+    }
+
+    #[tokio::test]
+    async fn a_research_run_with_a_dead_bridge_is_stopped_at_init() {
+        let fake = fake(
+            r#"echo '{"type":"system","subtype":"init","session_id":"s1","tools":[],"mcp_servers":[{"name":"standin","status":"failed"}]}'
+sleep 60"#,
+        );
+        let err = fake
+            .harness
+            .run(request_in(&fake, research_request()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, HarnessError::Exit { tail, .. } if tail.contains("not connected")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_returns_the_init_line_and_stops_the_cli() {
+        let fake = fake(&format!(
+            r#"printf '%s\n' "$@" > "$D/args"
+echo $$ > "$D/pid"
+echo '{INIT_LINE}'
+sleep 60"#
+        ));
+        let started = Instant::now();
+        let init = fake.harness.probe(fake.dir.path()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(init.tools, ["Bash", "Read"]);
+        assert!(gone(&fake.read("pid")).await);
+        let args = fake.read("args");
+        assert!(args.contains("stream-json"));
+        assert!(args.contains("--no-session-persistence"));
+        assert!(!args.contains("--setting-sources"));
+    }
+
+    #[tokio::test]
+    async fn probe_reports_a_cli_that_prints_no_init() {
+        let fake = fake("echo 'please log in' >&2\nexit 1");
+        let err = fake.harness.probe(fake.dir.path()).await.unwrap_err();
+        assert!(
+            matches!(&err, HarnessError::Spawn(text) if text.contains("please log in")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_lines_caps_output_and_keeps_draining() {
+        let input = b"one\ntwo-is-too-long\nthree\nfour\n".as_slice();
+        let mut seen = Vec::new();
+        read_lines(Some(input), 8, |line| {
+            seen.push(line.to_owned());
+            true
+        })
+        .await;
+        // "two-is-too-long" is over the cap and dropped; after 8 bytes in total nothing is parsed.
+        assert_eq!(seen, ["one"]);
+
+        let mut seen = Vec::new();
+        read_lines(Some(b"a\nb\nc".as_slice()), 1024, |line| {
+            seen.push(line.to_owned());
+            line != "b"
+        })
+        .await;
+        assert_eq!(seen, ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn read_tail_keeps_the_end() {
+        let input = vec![b'x'; 100_000];
+        let mut with_end = input.clone();
+        with_end.extend_from_slice(b"END");
+        let tail = read_tail(Some(with_end.as_slice()), 10).await;
+        assert_eq!(tail, "xxxxxxxEND");
     }
 }
