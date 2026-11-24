@@ -10,3 +10,7 @@ config.toml
 /state/
 /dist/
 /macos/Standin/.build/
+# Local agent tooling. A shared .claude/settings.json stays trackable.
+/.claude/*
+!/.claude/settings.json
+/.cursor/
