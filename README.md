@@ -1,269 +1,239 @@
 # standin
 
-An always-on agent that works your GitLab and Slack queue while you do something else.
-It runs on your machine, uses your existing Claude Code login, and asks you in a Slack DM before it says anything in your name.
+standin connects the messages addressed to you in Slack and GitLab with Claude Code running on your own Mac.
+When someone mentions you, asks for your review, or comments on your merge request, standin reads the context, runs your Claude headlessly to research and prepare the work, and brings the result back to you in a Slack DM.
+Anything said or done in your name waits for your tap, unless you asked for it yourself and policy allows it.
 
-## What it does
+It is one small Rust daemon plus a menu bar app.
+It uses the `claude` CLI you already have, with its login, its subscription quota, its connectors and its subagents.
+It never calls a model API directly, and it needs no server and no public URL.
 
-| When this happens | standin prepares | Default |
-| --- | --- | --- |
-| You are added as a reviewer on an MR, or the MR gets new commits | An independent code review at that exact commit. MRs from forks are reviewed too. | Approves on its own when two separate review passes both find nothing. Otherwise it drafts the review comments and asks you. |
-| Someone leaves unresolved comments on your MR | A fix commit, plus a reply for each thread | Pushes the fix on its own. Asks before posting the replies. A fix that touches CI configuration or a lockfile waits for you. |
-| The pipeline fails on your MR | A fix commit based on the failed job logs | Pushes the fix on its own. |
-| You are mentioned on a GitLab MR or issue | A reply draft. When no reply is needed, the todo is marked done. | Asks you. |
-| You, or a Slack user group you list, are mentioned in Slack | A reply draft, written after reading the thread. A group mention that needs no answer from you gets no draft. | Asks you. |
-| You DM the standin bot an instruction | A Slack message to a channel or a person, or a new merge request in one of your repositories | Always asks you. See [Instructions by DM](#instructions-by-dm). |
+## Who it is for
 
-"Asks you" means a Slack DM from the standin bot with **Approve**, **Reject**, and **Edit** buttons.
-That DM is the remote control.
-After you tap Approve, the DM changes to "Working on it" right away, and then to the result.
-It works from your phone with normal Slack push notifications.
+standin is for one person who gets a steady stream of Slack mentions, review requests and MR comments, and who already uses Claude Code.
+It works for one owner, and only the owner can instruct it.
+It is not a team chat bot.
 
-The rule behind the defaults is simple.
-Code actions run on their own, because CI, reviewers, and git history can catch and undo them.
-Words wait for you, because a message sent as you cannot be unsent.
+Nothing about one company or one person is hard-coded.
+Every source, model, limit and policy comes from the config file.
 
 ## How it works
 
 ```
-GitLab poll (REST) ─┐
-                    ├─> events ─> handler ─> proposal ─> policy ─┬─ auto ─> execute ─> DM "done"
-Slack poll (REST)  ─┘   (SQLite)  (headless Claude Code)        └─ ask ──> DM with buttons ─> execute
+Slack socket (events) --+
+Slack search (sweep)  --+--> intake --> filter --> conversation --+-- owner lane:    full Claude session --+
+GitLab todos (poll)   --+              and group   and session    +-- research lane: read-only session ----+
+                                                                                                           |
+          Slack / GitLab <-- executor <-- policy <-- proposals <-------------------------------------------+
+                                            |
+                                            +-- "ask": a card with Approve, Edit, Reject in your DM
 ```
 
-1. Two pollers turn things that need you into events.
-   Each event has a unique key, so polling twice never does the work twice.
-2. A handler runs a headless Claude Code session (`claude -p`) for the event.
-   A handler that fails is tried once more before the event is reported to you as failed.
-   Reviews get read-only file access to a fresh worktree of the MR.
-   Fixes get edit access to a fresh worktree and nothing else: no shell, no network, no connectors.
-3. The handler returns a proposal: a prepared commit, a review, a reply draft, a new Slack message, or a new merge request.
-4. Policy decides whether the proposal runs now or waits for your tap.
-5. The executor re-reads GitLab right before acting.
-   It refuses to push if the branch moved, and refuses to approve if new commits landed after the review.
+1. Slack events arrive over a Socket Mode websocket, so a mention reaches standin within a second.
+   A search sweep every 30 minutes catches anything missed while the Mac was asleep.
+   GitLab cannot push to a laptop, so standin polls your GitLab todos and your open MRs every 10 minutes.
+2. standin keeps only what is addressed to you: your DMs to the bot, mentions of you or of your user groups, and GitLab todos and activity on your MRs.
+   Messages in one Slack thread or one MR form a conversation, and each conversation keeps one Claude session that later messages resume.
+3. Your own requests, sent in the DM with the bot, run in the owner lane.
+   That is a full Claude session with your normal setup, in a sandbox that can write only inside its working directory.
+   Everyone else's messages run in the research lane, a read-only session whose only tools are a few Slack and GitLab reads served by standin itself.
+4. Every run returns proposals: a reply, a comment, an approval, a push or a new MR.
+   The policy decides for each one whether it runs now, waits for your tap, or is refused.
+5. The executor is plain code.
+   It re-reads live state right before acting, and refuses when the MR moved or someone already answered.
 
-standin keeps its own clones and worktrees under its state directory.
-It never touches your working copies.
-For an instruction about a repository, it reads only the folder names under `workDir` and the `origin` URL of the one you named.
+The full design is in [docs/design.md](docs/design.md).
 
-## Setup
+## What waits for you
 
-You need Node 24 or newer, the `claude` CLI logged in, `git` with SSH access to GitLab, and `glab` logged in (or a GitLab token).
-standin reads Slack itself, with your user token, so it needs no Slack connector or plugin in Claude.
+| Action | Default |
+| --- | --- |
+| Answer you in the DM with the bot | runs on its own |
+| Reply in a Slack thread or post a message as you | asks, and config cannot change it |
+| GitLab comment or thread reply | asks |
+| Approve an MR | asks |
+| Push to a `standin/*` branch for your own request | asks, `auto` allowed in config |
+| Push to a branch other people review | asks, with a diff card |
+| Open an MR | asks |
+| Merge, delete, force-push, change settings | refused |
+
+"Asks" means a card in your DM with the bot, with the exact final text, the destination, who asked, and the sources behind each claim.
+The buttons are Approve, Edit, Reject, and Answer when the run had open questions.
+Only a tap approves.
+A typed reply starts a short follow-up and produces a new version of the card.
+
+The DM with the bot also takes commands: `pause`, `resume`, `status`, `budget` and `log`.
+Reply "do it" to move research lane work into the owner lane.
+
+## Install
+
+You need macOS 13 or newer, the [Claude Code](https://claude.com/claude-code) CLI logged in, and `git`.
+
+### From the DMG
+
+1. Download `Standin.dmg` from the releases page, open it, and drag Standin to Applications.
+2. The app is signed ad hoc and not notarized, so macOS blocks the first launch.
+   Right-click Standin in Applications and choose Open, or allow it in System Settings, Privacy and Security.
+3. A Standin item appears in the menu bar.
+   It has no Dock icon and no window.
+
+### From source
+
+You need Rust 1.89 or newer and Xcode or the Command Line Tools.
+
+```bash
+./scripts/make-dmg.sh
+```
+
+The script builds the daemon and the app in release mode, assembles `dist/Standin.app`, signs it ad hoc, and writes `dist/Standin.dmg`.
+
+To run only the daemon, without the app:
+
+```bash
+cargo install --path crates/standin
+standin install
+```
+
+`standin install` writes a config template and registers the daemon as a LaunchAgent.
+Use either `standin install` or the app's Start at Login switch, not both.
+`standin uninstall` removes the LaunchAgent.
+
+On Linux, run `standin daemon` under your own service manager.
+The menu bar app and the Keychain are macOS only.
+
+## Set up
 
 ### 1. Create the Slack app
 
-1. Open https://api.slack.com/apps, choose **Create New App**, then **From a manifest**.
-2. Pick your workspace and paste the contents of [slack-app-manifest.yaml](slack-app-manifest.yaml).
-3. Install the app to the workspace.
+1. Open https://api.slack.com/apps, choose Create New App, then From a manifest.
+2. Pick your workspace and paste [slack-app-manifest.yaml](slack-app-manifest.yaml).
+   The comments in that file explain every scope and event.
+3. Install the app while signed in as yourself.
    Your workspace may require admin approval for this step.
 4. Collect three tokens:
-   - **Bot token** (`xoxb-`): OAuth & Permissions page.
-   - **User token** (`xoxp-`): the same page.
-     standin posts replies you approved with it, as you.
-     It also reads Slack with it: it searches for your mentions, reads the thread around one, and looks up the channel or person a DM instruction names.
-     If you change the scopes in the manifest later, reinstall the app and copy the new user token, because Slack issues a new one.
-   - **App token** (`xapp-`): Basic Information page, App-Level Tokens, with the `connections:write` scope.
+   - the bot token (`xoxb-`) from OAuth and Permissions,
+   - the user token (`xoxp-`) from the same page, which standin uses to read Slack and to post the replies you approved,
+   - the app token (`xapp-`) from Basic Information, App-Level Tokens, with the `connections:write` scope.
 
-### 2. Configure
+If you change scopes or events later, reinstall the app and copy the new user token, because Slack issues a new one.
 
-Both config files live in the standin checkout, next to the code.
-git ignores them, so your member ID and tokens never get committed.
-To keep them somewhere else, set `STANDIN_CONFIG_DIR` to that folder.
+For GitLab, create a personal access token with the `api` scope.
+GitLab is optional: set `gitlab.host = ""` for a Slack-only setup.
 
-```bash
-cp config.example.json config.json
-```
+### 2. Store the tokens
 
-Edit `config.json` and set `slack.ownerUserId` to your Slack member ID.
-You find it in Slack under your profile, in the three-dot menu, as **Copy member ID**.
-
-The example sets `workDir` to `~/code`.
-Point it at the folder that holds your repositories, or set it to `null` if you do not want instructions about repositories.
-
-The example sets `git.signingKey` to `~/.ssh/id_ed25519.pub`, so commits are signed with that key.
-Point it at your own SSH public key, or set it to `null` for unsigned commits.
-
-Put the secrets in `.env` in the same folder and make the file private:
-
-```
-SLACK_BOT_TOKEN=xoxb-...
-SLACK_APP_TOKEN=xapp-...
-SLACK_USER_TOKEN=xoxp-...
-```
+Tokens never go in the config file.
+standin reads them from the macOS Keychain, as generic passwords with the service `standin`:
 
 ```bash
-chmod 600 .env
+security add-generic-password -s standin -a slack-bot-token -w
+security add-generic-password -s standin -a slack-app-token -w
+security add-generic-password -s standin -a slack-user-token -w
+security add-generic-password -s standin -a gitlab-token -w
 ```
 
-`GITLAB_TOKEN` is optional.
-Without it, standin uses the token that `glab` already holds.
+Each command prompts for the value, so it stays out of your shell history.
+The first time the daemon reads a token, macOS asks whether `standin` may use it.
+Choose Always Allow.
 
-### 3. Check and run
+The fallback is a `.env` file next to `config.toml`, with `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_USER_TOKEN` and `GITLAB_TOKEN`.
+standin refuses to read it unless only you can read it (`chmod 600`).
 
-```bash
-npm install
-```
+### 3. Configure
 
-```bash
-./bin/standin doctor
-```
+Config lives in `~/Library/Application Support/Standin/config.toml`, or in the folder named by `STANDIN_HOME`.
+Choose Open Config Folder in the menu: it creates the folder and an annotated `config.toml` there when there is none yet.
 
-```bash
-./bin/standin run
-```
+Only `[owner]` is required: your Slack member ID and workspace ID.
+Every other key has a default, and [config.example.toml](config.example.toml) explains each one.
+The main ones are:
 
-To keep it running after reboots, install the LaunchAgent.
-The command writes the plist and prints the one `launchctl` line for you to run.
-When launchd stops the daemon, standin kills the Claude run in progress and picks the event up again on the next start.
-Only one daemon can run per `stateDir`, so `standin run` exits with an error while the LaunchAgent is loaded.
+- `slack.group_ids`: user groups whose mentions count as mentions of you.
+- `gitlab.host` and `gitlab.projects`: the GitLab host, and the project path prefixes standin may act on.
+- `trust.people`: people whose requests get a higher priority, though they still never instruct standin.
+- `models.owner` and `models.research`: the model and effort for each lane, by default `claude-opus-5-5` with `medium` effort.
+- `limits`: parallel runs, the spend cap per run and per session, and the daily caps on spend and runs.
+- `policy`: changes to the defaults above.
+  A change can only make an action stricter, except `push_standin_branch`, which may be set to `auto`.
+- `power.keep_awake`: whether to keep the Mac from idling into sleep while it is on power.
 
-```bash
-./bin/standin install
-```
+An unknown key is an error, so a typo never falls back to a default silently.
 
-`./bin/standin uninstall` removes the plist and prints the `launchctl` line that stops the daemon.
+### 4. Check and start
 
-## Remote control
+Choose Run Doctor in the menu, or run `standin doctor`.
+It checks the config, the tokens and their Slack scopes, the Socket Mode connection, GitLab, the `claude` CLI and power settings, without making any model call.
 
-DM the standin bot in Slack:
+Then turn on Start at Login in the menu.
+That registers the daemon bundled inside the app as a login item, starts it now, and starts it again at every login.
+macOS may ask you to allow it in System Settings, Login Items.
 
-- `pause` stops polling and stops starting new work.
-- `resume` continues.
-- `status` shows whether standin is paused, pending approvals, queued events, and agent runs in the last 24 hours.
-- Any other text is an instruction, described in the next section.
+## The menu bar app
 
-The three commands also exist on the command line: `standin pause`, `standin resume`, `standin status`.
+The menu shows whether standin is running or paused, the number of cards waiting for you, the queue, and the runs and spend of the last 24 hours.
+It has Pause and Resume, Open Log, Open Config Folder, Run Doctor, and the Start at Login switch.
+It reads the status by running `standin status --json` every 30 seconds and does nothing else in the background.
 
-## Instructions by DM
+Quitting the app does not stop the daemon.
+Turning off Start at Login stops it.
 
-Send the standin bot a DM in plain words, and it prepares the action for you.
-Three examples:
+The command line offers the same: `standin status`, `standin pause`, `standin resume` and `standin doctor`.
+The binary is at `/Applications/Standin.app/Contents/Helpers/standin`, and you can link it into your `PATH`.
 
-- `send a message to #backend saying the deploy is done`
-- `tell Priya I will review her MR after lunch`
-- `in the billing-api repo rename the env var FOO to BAR and open an MR`
+## Security model
 
-standin answers "On it." and works on the instruction like on any other event.
-The result is the same DM with **Approve**, **Reject**, and **Edit** buttons.
-Nothing from an instruction is sent, pushed, or opened without your Approve tap.
-That holds whatever the policy says, because a model picked the channel, the person, or the code change.
-
-Two kinds of action are supported.
-
-- **A Slack message.**
-  standin looks up the channel or the person, and shows you the destination and the exact text.
-  If it finds no match, or more than one, it tells you and drafts nothing.
-  When you give exact wording, that wording is used.
-  Approving posts a new message as you, in the channel or as a direct message.
-- **A merge request.**
-  `workDir` is the folder that holds your repositories, for example `~/code`.
-  You name a repository by its folder name there.
-  standin reads the `origin` URL of that folder to find the GitLab project, and refuses a project on another host or outside `projects`.
-  For a code change, it edits a fresh checkout of the default branch in its own state directory, commits, and shows you the title, the description, and the changed files.
-  Approving pushes a new branch named `standin/<slug>-<commit>` and opens the merge request.
-  The push can only create that branch: it fails if the branch already exists, and it never goes to the default branch.
-  You can also ask for a merge request for a branch that is already on GitLab, for example `open an MR for branch feature/x in billing-api`.
-  Then nothing is pushed.
-
-Anything else gets a short answer instead of a proposal: a question, an unclear instruction, a repository that is not under `workDir`, or more than one action in one message.
-An instruction can be up to 4000 characters long.
-While standin is paused, an instruction is queued and starts after `resume`.
-
-## Config
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `gitlab.host` | `gitlab.com` | GitLab host name, without scheme or path. |
-| `slack.ownerUserId` | required | Your Slack member ID. Only this user can approve. |
-| `slack.groupIds` | `[]` | Slack user group IDs, for example `["S012ABC"]`, whose mentions also count as mentions of you. Search Slack for a message that mentions the group: it shows the group as `<@S...>`. |
-| `policy.mr_push_fix` | `auto` | Push fix commits to your own MR branches. |
-| `policy.mr_approve` | `auto` | Approve MRs that passed both review passes clean. |
-| `policy.mr_review_comments` | `ask` | Post review findings. |
-| `policy.gitlab_note` | `ask` | Post GitLab comments and thread replies. |
-| `policy.slack_reply` | `ask` | Post Slack replies as you. A message from a DM instruction always asks. |
-| `policy.mr_open` | `ask` | Open a merge request. Only DM instructions produce one, and those always ask. |
-| `poll.gitlabSeconds` | `60` | GitLab poll interval. This poll costs no Claude usage. |
-| `poll.slackSeconds` | `60` | Slack poll interval, at least 10. Each poll is one Slack search per ID: you and each group in `slack.groupIds`. It uses no Claude usage. |
-| `limits.agentRunsPerDay` | `500` | Hard cap on Claude runs per 24 hours. standin pauses itself and tells you when it is reached. |
-| `limits.fixAttemptsPerMr` | `3` | Fix pushes per MR before standin stops trying. |
-| `limits.runBudgetUsd` | `5` | Spend cap for a single run. |
-| `models.work` | `opus` | Model for reviews, fixes, and drafts. |
-| `git.signingKey` | `null` | Path to an SSH public key. When set, commits are signed with it. |
-| `projects` | `[]` | Project path prefixes standin may act on. Empty means all. |
-| `stateDir` | `.state` in the standin checkout | Directory for the database, managed clones, worktrees, and the log. git ignores it. Absolute, or starting with `~/`. |
-| `workDir` | `null` | Folder that holds your repositories, for example `~/code`. A DM instruction names a repository by its folder name there. Absolute, or starting with `~/`. `null` turns repository instructions off. |
-
-Set any policy to `ask` to get a button for it, or to `auto` to let it run.
-Proposals that come from a DM instruction wait for your tap under either setting.
-
-## Safety model
-
-Everything standin reads from GitLab and Slack was written by other people, and some of it will try to steer an AI.
+Everything standin reads from Slack and GitLab was written by other people, and some of it will try to steer an AI.
 The design assumes that.
-The one exception is a DM that you send to the standin bot: that text is your instruction.
-Everything a run reads while carrying it out, in Slack or in a repository, is still treated as data.
 
-- **The model never holds credentials for actions.**
-  Claude runs prepare proposals.
-  Plain code pushes, approves, and posts, after policy and after re-checking state.
-- **Runs are boxed in.**
-  Review runs can only read files in the MR worktree.
-  Fix runs can only read and edit files there.
-  A run that makes the code change for a DM instruction has the same limits, in a fresh checkout of the default branch.
-  None of them has a shell, network access, or connectors.
-  Runs that draft a GitLab reply, sort a DM instruction, or write a merge request text have no tools at all.
-  No run reads Slack.
-  standin reads the thread itself and hands it to the run as untrusted text.
-  No run loads your user, project, or local Claude Code settings, so the plugins and hooks you configured there stay out.
-- **Automatic approval needs two independent passes.**
-  The second pass is told to find a reason not to approve.
-  A truncated diff is never approved automatically.
-- **Replies never get ahead of the fix they describe.**
-  When a fix push fails, is rejected, or waits for you, the thread replies from the same event wait for you too, whatever the policy says.
-- **GitLab comments say an AI drafted them.**
-  Every comment standin posts on GitLab ends with the line `_[Drafted with AI assistant]_`.
-  Slack replies do not get it.
-- **Approval and push are pinned to a commit.**
-  GitLab rejects the approval if the MR head changed.
-  The push uses a lease on the commit the fix was built on.
-  standin reviews MRs from forks, and never pushes to one.
-- **Only you can approve, and only you can instruct.**
-  Button clicks from any other Slack user are ignored.
-  So is a DM from anyone else, and nothing written in a channel, a thread, or a repository counts as an instruction.
-- **An instruction never acts on its own.**
-  Every proposal from a DM instruction waits for your Approve tap, also under an `auto` policy.
-  A new branch is pushed in a way that can only create it, never overwrite one.
-- **A crash never repeats an action.**
-  A proposal that was mid-execution at a crash is marked failed and reported, not retried.
-  An event that had already started submitting its drafts is marked failed and reported too, not handled again.
+- The only instruction source is your own DM with the bot, verified by user ID, team ID and DM channel ID.
+  Every other text is data, and forwarding a message never gives it your authority.
+- No Claude run both reads other people's text and holds a tool that writes as you.
+  Research lane runs load none of your Claude settings, and their only tools are read-only calls that the daemon serves and records.
+- Owner lane runs use your Claude setup, but their shell runs in Claude Code's sandbox and can write only inside the run's own directory.
+  Connector tools whose names do not read as reads, such as send, post, create or delete, are denied.
+- Claude processes get a scrubbed environment without the Slack or GitLab tokens.
+  Only the executor, which is plain code, holds the write credentials.
+- Slack posts never unfurl links, GitLab quick actions such as `/merge` are neutralized, and every executed action is written to an append-only audit table.
+- `pause` in the DM, `standin pause`, the menu's Pause item, or a `PAUSE` file in the state directory stops all new runs and actions at once.
 
-## Known limits
+## Limits
 
-- Fix runs cannot run your test suite, because they have no shell.
-  CI is the test run.
-  If the pipeline fails, that failure becomes the next event, up to `limits.fixAttemptsPerMr`.
-  The same goes for a code change from a DM instruction, so read the diff of the merge request it opens.
-- A DM instruction covers one action: one Slack message, or one merge request.
-  The approval DM for a new merge request shows the changed files and line counts, not the full diff.
-- If your commit signing key is a hardware key that needs a touch, unattended signed commits cannot work.
-  Use a signing key that does not need presence for `git.signingKey`.
-- Commits use the git identity that applies to the state directory, and `standin doctor` prints it.
-  If you set your identity with `includeIf "gitdir:..."`, add a matching block for the state directory.
-- Slack mentions arrive after up to `poll.slackSeconds`, plus the few seconds Slack takes to index a message for search.
-- Mentions from before standin first polled are never answered.
-- Review findings are posted as one summary note, not as inline diff comments.
+- macOS runs no code while the Mac sleeps.
+  A locked screen is fine, and on power standin keeps the Mac from idling into sleep.
+  Closing the lid still sleeps the Mac unless it is in clamshell mode with power and an external display.
+  After a wake, the Slack sweep and the GitLab poll pick up what arrived during sleep.
+- GitLab events arrive up to 10 minutes late, because GitLab is polled.
+- Spend caps in standin cannot see your interactive Claude use.
+  `standin doctor` reminds you to check whether extra usage is turned on for your Claude account.
+- The DMG is built for the architecture of the Mac that built it, and it is not notarized.
+- Claude Code is the only harness today.
+  Model work goes through a `Harness` trait, so another agent CLI can be added later.
+- Jira and Confluence are not sources yet.
 
 ## Development
 
 ```bash
-npm run typecheck
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+swift test --package-path macos/Standin
 ```
 
-```bash
-npm test
+Set `STANDIN_HOME` to a folder of your own, such as the checkout, so a development daemon never touches your real config and state.
+git ignores `config.toml`, `.env` and `state/` in the checkout.
+
+The repository layout:
+
+```
+crates/standin/        Rust daemon, CLI, and the mcp-read bridge
+macos/Standin/         Swift menu bar app
+scripts/make-dmg.sh    release build of the app and the DMG
+docs/design.md         the design
+src/, test/            v1 TypeScript daemon, removed once v2 reaches parity
 ```
 
-Source runs directly on Node with type stripping.
-There is no build step.
-[src/types.ts](src/types.ts) holds every shared contract and is the place to start reading.
+## v1 (TypeScript)
+
+v1 is the Node daemon in `src/`, configured with `config.json` and started with `./bin/standin run`.
+It polls Slack and GitLab, and it keeps running until v2 reaches parity.
+Its sources are the reference for v2's behavior, and they will be removed once v2 replaces them.
