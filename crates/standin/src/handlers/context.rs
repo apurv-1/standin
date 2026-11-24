@@ -742,6 +742,33 @@ pub fn gitlab_mr_links(text: &str, host: &str) -> Vec<(String, u64)> {
     found
 }
 
+/// Finds GitLab project links on `host` in owner text, for example
+/// `https://host/group/repo` or `https://host/group/repo/-/tree/main`. Merge request links count
+/// too, by their project. A group link looks the same as a project link, so callers check the
+/// path with the API before using it.
+pub fn gitlab_project_links(text: &str, host: &str) -> Vec<String> {
+    let pattern = format!(r"https://{}/([\w./-]+)", regex::escape(host));
+    let Ok(re) = Regex::new(&pattern) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = Vec::new();
+    for cap in re.captures_iter(text) {
+        let path = &cap[1];
+        let path = path.split_once("/-/").map_or(path, |(project, _)| project);
+        let path = path.trim_end_matches('/');
+        let path = path.strip_suffix(".git").unwrap_or(path);
+        let segments: Vec<&str> = path.split('/').collect();
+        let valid = segments.len() >= 2
+            && segments
+                .iter()
+                .all(|s| !s.is_empty() && *s != "-" && !s.starts_with('.'));
+        if valid && !found.iter().any(|f| f == path) {
+            found.push(path.to_owned());
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::rc::Rc;
@@ -750,6 +777,17 @@ pub(crate) mod tests {
     use crate::handlers::testkit::*;
     use crate::handlers::tests::{deps_with, owner_dm_work, work_with};
     use crate::model::*;
+
+    #[test]
+    fn project_links_are_found_in_owner_text() {
+        let text = "fix <https://gitlab.example.com/g/sub/r/-/tree/main/src|the code>, see \
+                    https://gitlab.example.com/g/r.git and https://gitlab.example.com/g/r/-/merge_requests/4 \
+                    but not https://gitlab.example.com/solo or https://other.example.com/x/y";
+        assert_eq!(
+            gitlab_project_links(text, "gitlab.example.com"),
+            vec!["g/sub/r".to_owned(), "g/r".to_owned()]
+        );
+    }
 
     #[test]
     fn pack_cap_holds_several_pieces() {

@@ -538,34 +538,67 @@ fn workspace_mr(work: &WorkItem, config: &Config) -> Option<(String, u64)> {
     })
 }
 
-/// Checks out the MR this owner lane work is about, when there is one GitLab and config allow.
+/// The project this owner lane work names without naming an MR: the first project link in the
+/// owner's DM.
+fn workspace_project(work: &WorkItem, config: &Config) -> Option<String> {
+    let host = config.gitlab.host.as_deref()?;
+    work.events.iter().find_map(|e| match &e.payload {
+        EventPayload::OwnerDm(dm) => context::gitlab_project_links(&dm.text, host)
+            .into_iter()
+            .find(|path| project_allowed(path, &config.gitlab.projects)),
+        _ => None,
+    })
+}
+
+/// Checks out what this owner lane work is about, when GitLab and config allow: the MR it names,
+/// or else the default branch of a project the owner linked.
 async fn open_workspace(
     work: &WorkItem,
     deps: &HandlerDeps,
 ) -> Result<Option<Workspace>, HandlerError> {
-    let (Some(gitlab), Some((project, iid))) = (&deps.gitlab, workspace_mr(work, &deps.config))
-    else {
+    let Some(gitlab) = &deps.gitlab else {
         return Ok(None);
     };
-    if !project_allowed(&project, &deps.config.gitlab.projects) {
-        return Ok(None);
+    if let Some((project, iid)) = workspace_mr(work, &deps.config) {
+        if !project_allowed(&project, &deps.config.gitlab.projects) {
+            return Ok(None);
+        }
+        let mr = gitlab.mr(&project, iid).await?;
+        // GitLab follows a renamed path. The allowlist applies to the project that will be touched.
+        let info = gitlab.project(&mr.project_path).await?;
+        if !project_allowed(&info.path, &deps.config.gitlab.projects) {
+            return Ok(None);
+        }
+        let tree = deps
+            .repos
+            .worktree(&info, &format!("refs/merge-requests/{iid}/head"))
+            .await?;
+        return Ok(Some(Workspace {
+            project: info,
+            dir: tree.dir,
+            base_sha: tree.base_sha,
+            // A fork's branch cannot be pushed to, so its checkout is for reading only.
+            mr_branch: (!mr.from_fork).then(|| mr.source_branch.clone()),
+        }));
     }
-    let mr = gitlab.mr(&project, iid).await?;
-    // GitLab follows a renamed path. The allowlist applies to the project that will be touched.
-    let info = gitlab.project(&mr.project_path).await?;
+    let Some(path) = workspace_project(work, &deps.config) else {
+        return Ok(None);
+    };
+    let info = match gitlab.project(&path).await {
+        Ok(info) => info,
+        // A group link looks like a project link. Without a project the run gets a plain directory.
+        Err(ApiError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     if !project_allowed(&info.path, &deps.config.gitlab.projects) {
         return Ok(None);
     }
-    let tree = deps
-        .repos
-        .worktree(&info, &format!("refs/merge-requests/{iid}/head"))
-        .await?;
+    let tree = deps.repos.worktree(&info, &info.default_branch).await?;
     Ok(Some(Workspace {
         project: info,
         dir: tree.dir,
         base_sha: tree.base_sha,
-        // A fork's branch cannot be pushed to, so its checkout is for reading only.
-        mr_branch: (!mr.from_fork).then(|| mr.source_branch.clone()),
+        mr_branch: None,
     }))
 }
 
@@ -1709,6 +1742,33 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(description, "Renames it.\n\\/merge");
         assert_eq!(handled.proposals[1].draft.action, ActionKind::GitlabNote);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_owner_dm_naming_a_project_works_on_its_default_branch() {
+        let s = setup(
+            vec![Ok(output(vec![push_json(
+                "push_standin_branch",
+                "standin/typo",
+                "fix: correct the typo",
+            )]))],
+            Some(FakeGitlab::default()),
+        );
+        *s.repos.commit.borrow_mut() = Some(Commit {
+            sha: "c1".into(),
+            diff_stat: "1 file".into(),
+            files: vec!["README.md".into()],
+        });
+        let lanes = FakeLanes::default();
+        let work =
+            owner_dm_work("fix the typo in https://gitlab.example.com/g/r/-/blob/main/README.md");
+        let handled = run_work(&work, None, &s.deps, &lanes).await.unwrap();
+        let log = s.repos.log();
+        assert_eq!(log[0], "worktree g/r main");
+        let prepared = handled.proposals[0].prepared.as_ref().unwrap();
+        assert_eq!(prepared.branch, "standin/typo");
+        assert_eq!(prepared.base_sha, None);
+        assert_eq!(handled.proposals[0].decision, PolicyDecision::Ask);
     }
 
     #[tokio::test(flavor = "current_thread")]
