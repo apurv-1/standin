@@ -1,8 +1,9 @@
 //! `standin doctor`: checks the setup without calling the model.
 //!
 //! It reads the config and the tokens, asks Slack and GitLab who the tokens belong to, checks the
-//! user token's scopes, opens a Socket Mode connection and closes it, and checks that the `claude`
-//! CLI is installed and logged in. It never starts a model run and never posts anything.
+//! user token's scopes, opens a Socket Mode connection and closes it (only when the daemon is not
+//! running, since the daemon holds its own), and checks that the `claude` CLI is installed and
+//! logged in. It never starts a model run and never posts anything.
 
 use std::path::Path;
 use std::time::Duration;
@@ -111,7 +112,8 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
     };
 
     if let (Some(config), Some(secrets)) = (&config, &secrets) {
-        checks.extend(slack_checks(config, secrets).await);
+        let daemon_running = crate::daemon::daemon_running(&paths.state_dir);
+        checks.extend(slack_checks(config, secrets, daemon_running).await);
         checks.extend(gitlab_checks(config, secrets).await);
     }
 
@@ -138,7 +140,10 @@ async fn timed<T, E: std::fmt::Display>(
     }
 }
 
-async fn slack_checks(config: &Config, secrets: &Secrets) -> Vec<Check> {
+/// `daemon_running` skips opening the websocket. Slack spreads envelopes over every open
+/// connection of the app and never redelivers an unacknowledged card tap, so a second connection
+/// next to the daemon's could swallow one.
+async fn slack_checks(config: &Config, secrets: &Secrets, daemon_running: bool) -> Vec<Check> {
     let mut checks = Vec::new();
     let api = match SlackWeb::new(SlackTokens {
         bot: secrets.slack_bot.clone(),
@@ -212,29 +217,7 @@ async fn slack_checks(config: &Config, secrets: &Secrets) -> Vec<Check> {
         Err(err) => checks.push(Check::fail("slack bot token", err)),
     }
 
-    match timed(api.socket_url()).await {
-        Ok(url) => {
-            let connect = tokio_tungstenite::connect_async(url.as_str());
-            match tokio::time::timeout(CHECK_TIMEOUT, connect).await {
-                Ok(Ok((mut ws, _))) => {
-                    let _ = ws.close(None).await;
-                    checks.push(Check::ok("slack socket mode", "connected and closed again"));
-                }
-                Ok(Err(err)) => checks.push(Check::fail(
-                    "slack socket mode",
-                    format!("the websocket did not open: {err}"),
-                )),
-                Err(_) => checks.push(Check::fail(
-                    "slack socket mode",
-                    "the websocket did not open in time",
-                )),
-            }
-        }
-        Err(err) => checks.push(Check::fail(
-            "slack socket mode",
-            format!("apps.connections.open failed: {err}; is Socket Mode on, with an app token that has connections:write?"),
-        )),
-    }
+    checks.push(socket_check(timed(api.socket_url()).await, daemon_running).await);
     checks
 }
 
@@ -298,6 +281,42 @@ pub fn claude_bin(config_bin: Option<&Path>) -> std::path::PathBuf {
     crate::harness::claude::resolve_bin(
         std::env::var_os(crate::harness::claude::BIN_ENV),
         config_bin,
+    )
+}
+
+/// Opens the Socket Mode websocket at `socket_url` and closes it again, unless `daemon_running`.
+async fn socket_check(socket_url: Result<url::Url, String>, daemon_running: bool) -> Check {
+    match socket_url {
+        Ok(_) if daemon_running => socket_check_skipped(),
+        Ok(url) => {
+            let connect = tokio_tungstenite::connect_async(url.as_str());
+            match tokio::time::timeout(CHECK_TIMEOUT, connect).await {
+                Ok(Ok((mut ws, _))) => {
+                    let _ = ws.close(None).await;
+                    Check::ok("slack socket mode", "connected and closed again")
+                }
+                Ok(Err(err)) => Check::fail(
+                    "slack socket mode",
+                    format!("the websocket did not open: {err}"),
+                ),
+                Err(_) => Check::fail("slack socket mode", "the websocket did not open in time"),
+            }
+        }
+        Err(err) => Check::fail(
+            "slack socket mode",
+            format!(
+                "apps.connections.open failed: {err}; is Socket Mode on, with an app token that has connections:write?"
+            ),
+        ),
+    }
+}
+
+/// The socket line when the daemon already holds the Socket Mode connection.
+fn socket_check_skipped() -> Check {
+    Check::ok(
+        "slack socket mode",
+        "the app token can open a connection; the websocket itself was not opened because the \
+         running daemon already holds one",
     )
 }
 
@@ -434,6 +453,37 @@ mod tests {
             assert!(power_check(setting).detail.contains("closed lid"));
         }
         assert_eq!(power_check(KeepAwake::Never).level, Level::Warn);
+    }
+
+    #[test]
+    fn a_running_daemon_keeps_the_only_socket_mode_connection() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url =
+                url::Url::parse(&format!("ws://{}/link", listener.local_addr().unwrap())).unwrap();
+
+            let check = socket_check(Ok(url.clone()), true).await;
+            assert_eq!(check.level, Level::Ok);
+            assert!(check.detail.contains("running daemon"), "{}", check.detail);
+            let accepted =
+                tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+            assert!(accepted.is_err(), "doctor connected next to the daemon");
+
+            // Without a daemon, doctor does try the websocket.
+            let (check, accepted) = tokio::join!(
+                socket_check(Ok(url), false),
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    drop(socket);
+                })
+            );
+            assert!(accepted.is_ok());
+            assert_eq!(check.level, Level::Fail);
+        });
     }
 
     #[test]
