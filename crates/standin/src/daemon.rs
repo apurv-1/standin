@@ -1370,6 +1370,13 @@ impl Daemon {
         let _ = self
             .store
             .put_cached(&summary_key(handled.run.run_id), "1", &handled.summary);
+        if handled.owner_only {
+            let _ = self.store.put_cached(
+                &DmPost::owner_only_run_key(handled.run.run_id),
+                DmPost::VERSION,
+                "1",
+            );
+        }
         // The run saw what earlier runs still had waiting and was told its answer replaces them,
         // so they are retired even when it asks nothing new.
         if let Err(err) = self.store.supersede_pending(key, handled.run.run_id) {
@@ -1472,6 +1479,25 @@ impl Daemon {
         self.draw_card(key, false).await
     }
 
+    /// Shows a card and remembers that its message is the card of `key`, so the owner's DM
+    /// history shows it as a reference instead of the other people's text it quotes.
+    async fn show_card(
+        &self,
+        key: &ConversationKey,
+        card: &CardView,
+        existing: Option<&MessageRef>,
+    ) -> Result<MessageRef, crate::traits::NotifyError> {
+        let at = self.notifier.show_card(card, existing).await?;
+        if let Err(err) = self.store.put_cached(
+            &DmPost::key(&at.ts),
+            DmPost::VERSION,
+            &DmPost::Card(key.clone()).encode(),
+        ) {
+            tracing::warn!(error = %err, "could not remember a card message");
+        }
+        Ok(at)
+    }
+
     /// Draws the conversation's card. With `new_message`, a pending card is posted as a new message
     /// instead of updating the old one, which keeps showing how its own proposal ended.
     async fn draw_card(&self, key: &ConversationKey, new_message: bool) -> bool {
@@ -1505,7 +1531,7 @@ impl Daemon {
             .card
             .as_ref()
             .filter(|_| !new_message || pending.is_empty());
-        match self.notifier.show_card(&card, existing).await {
+        match self.show_card(key, &card, existing).await {
             Ok(at) => {
                 if conversation.card.as_ref() != Some(&at)
                     && let Err(err) = self.store.set_card(key, &at)
@@ -1655,7 +1681,9 @@ impl Daemon {
                     .ok()
                     .flatten();
                 let existing = conversation.and_then(|c| c.card);
-                let _ = self.notifier.show_card(&working, existing.as_ref()).await;
+                let _ = self
+                    .show_card(&proposal.conversation, &working, existing.as_ref())
+                    .await;
                 let mut approved = proposal.clone();
                 approved.status = ProposalStatus::Approved;
                 self.execute(
@@ -1792,8 +1820,7 @@ impl Daemon {
         if let Some(first) = pending.first() {
             let revising = self.card_view(first, CardState::Revising);
             let _ = self
-                .notifier
-                .show_card(&revising, conversation.card.as_ref())
+                .show_card(&key, &revising, conversation.card.as_ref())
                 .await;
         }
         let item = WorkItem {

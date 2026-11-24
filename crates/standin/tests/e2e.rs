@@ -642,6 +642,22 @@ async fn a_group_mention_becomes_a_research_run_and_an_ask_card() {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].draft.action, ActionKind::SlackReply);
         assert_eq!(pending[0].lane, Lane::Research);
+        // The card message is remembered as the conversation's card, so the owner's DM history
+        // shows it as a reference instead of Alice's text.
+        let at = world
+            .store
+            .conversation(&pending[0].conversation)
+            .unwrap()
+            .unwrap()
+            .card
+            .unwrap();
+        assert_eq!(
+            world
+                .store
+                .cached(&DmPost::key(&at.ts), DmPost::VERSION)
+                .unwrap(),
+            Some(DmPost::Card(pending[0].conversation.clone()).encode())
+        );
 
         // A tap from anyone but the owner does nothing.
         let tap = |user: &str| CardAction {

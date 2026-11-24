@@ -325,6 +325,50 @@ pub struct MessageRef {
     pub ts: String,
 }
 
+/// What standin posted in the owner's DM, remembered by the message's ts so the owner's DM
+/// history can tell standin's own words from other people's text. It is kept in the store's cache
+/// under `DmPost::key`, with `DmPost::VERSION`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DmPost {
+    /// An answer from an owner lane run that read only what the owner wrote, so it holds no
+    /// outside text.
+    OwnerAnswer,
+    /// The card of a conversation. It quotes other people's text and drafts.
+    Card(ConversationKey),
+}
+
+impl DmPost {
+    pub const VERSION: &str = "1";
+
+    /// The cache key for the message at `ts` in the owner's DM.
+    pub fn key(ts: &str) -> String {
+        format!("dm_post:{ts}")
+    }
+
+    /// The cache key that marks a run as having read only the owner's text.
+    pub fn owner_only_run_key(run_id: Uuid) -> String {
+        format!("owner_only_run:{run_id}")
+    }
+
+    pub fn encode(&self) -> String {
+        match self {
+            DmPost::OwnerAnswer => "answer".into(),
+            DmPost::Card(key) => format!("card {key}"),
+        }
+    }
+
+    /// `None` for anything this version did not write.
+    pub fn decode(text: &str) -> Option<DmPost> {
+        match text {
+            "answer" => Some(DmPost::OwnerAnswer),
+            _ => text
+                .strip_prefix("card ")
+                .and_then(|key| key.parse().ok())
+                .map(DmPost::Card),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // GitLab records
 // ---------------------------------------------------------------------------------------------

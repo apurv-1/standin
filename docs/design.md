@@ -111,7 +111,9 @@ Every run marks its working directory as used, and hourly cleanup removes only d
 Before a new session starts, plain code builds a context pack with REST calls:
 the thread text with names resolved, the MR title, description, changed files, unresolved discussions and failed job log tails, and the owner's last 12 DMs for owner lane work.
 In the owner's DM history each line says whether the owner or standin wrote it.
-standin's own lines can quote other people's text, so a history that holds any of them is labeled with the lowest tier, not as the owner's.
+standin's cards, quoted threads and drafts carry other people's text, so standin replaces each of its lines with a short reference such as "[standin card for <conversation>]".
+The only standin lines kept word for word are answers from owner lane runs that read only what the owner wrote, which standin remembers by message ts when it posts them.
+The history then holds only the owner's words and standin's own, so it keeps the owner's tier and a follow-up DM after a card keeps the owner's web and connector tools.
 CI job and stage names come from the branch's `.gitlab-ci.yml`, so they go inside the fence with the job log.
 Each piece is cached by version: the thread's latest ts, the MR head sha.
 Claude gets this as untrusted data inside fenced blocks.
@@ -139,7 +141,7 @@ For the owner's own requests.
   A run directory created after the run started is kept from the shell, but not from the file tools.
 - WebFetch, WebSearch and read-only connector tools are allowed only when the owner wrote everything the run reads.
   That means no promotion, only the owner's events, only owner context pieces, no checked out repository, and a resumed session that saw nothing else either.
-  Promoted work, linked threads or MRs, a DM history that holds standin's own lines, and worktree runs lose them, and they are denied by name so the owner's own allow rules cannot bring them back.
+  Promoted work, linked threads or MRs, and worktree runs lose them, and they are denied by name so the owner's own allow rules cannot bring them back.
   A web fetch is also a way to send data out, so a run that read other people's text never gets one.
 - Connector tools are allowed only when their names read as reads.
   At startup standin asks the CLI for the tool list (the `system/init` line, before any model call) and builds an allowlist from names matching `search|read|get|list|fetch|view|query|lookup|describe|history`.

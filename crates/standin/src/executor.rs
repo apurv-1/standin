@@ -33,9 +33,9 @@ use uuid::Uuid;
 
 pub use crate::gitlab::neutralize_quick_actions;
 use crate::model::{
-    ActionKind, ActionTarget, Approver, AuditEntry, AuditOutcome, ConversationKey, EventPayload,
-    MrRef, NoteTarget, Noteable, PolicyDecision, PreparedChange, Proposal, ProposalStatus,
-    Timestamp,
+    ActionKind, ActionTarget, Approver, AuditEntry, AuditOutcome, ConversationKey, DmPost,
+    EventPayload, MrRef, NoteTarget, Noteable, PolicyDecision, PreparedChange, Proposal,
+    ProposalStatus, Timestamp,
 };
 use crate::policy::STANDIN_BRANCH_PREFIX;
 use crate::slack::{compare_ts, escape_mrkdwn};
@@ -206,9 +206,30 @@ impl Executor {
             text,
             blocks: None,
         };
-        self.slack
+        let at = self
+            .slack
             .post_message(SlackIdentity::Bot, &message)
             .await?;
+        // An answer from a run that read only the owner's text may stay in the owner's DM
+        // history word for word. Every other line of standin's there is shown as a reference.
+        let owner_only = self
+            .store
+            .cached(
+                &DmPost::owner_only_run_key(proposal.run_id),
+                DmPost::VERSION,
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        if owner_only
+            && let Err(err) = self.store.put_cached(
+                &DmPost::key(&at.ts),
+                DmPost::VERSION,
+                &DmPost::OwnerAnswer.encode(),
+            )
+        {
+            tracing::warn!(error = %err, "could not remember an answer in the owner's DM");
+        }
         Ok("Answered in your DM".into())
     }
 
@@ -989,6 +1010,27 @@ mod tests {
         assert_eq!(posts[0].0, SlackIdentity::Owner);
         assert_eq!(posts[1].0, SlackIdentity::Bot);
         assert_eq!(posts[1].1.channel, "DBOT");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_answers_of_owner_only_runs_are_remembered_word_for_word() {
+        let r = rig(FakeGitlab::default());
+        let mut dm = proposal(ActionKind::DmOwner, ActionTarget::OwnerDm, Some("done"));
+        dm.decision = PolicyDecision::Auto;
+        let remembered = |r: &Rig| {
+            r.store
+                .cached(&DmPost::key("1772359200.000900"), DmPost::VERSION)
+                .unwrap()
+        };
+        // A run that read other people's text: its answer stays a reference in the history.
+        r.exec.execute(&dm, &Approver::Policy).await.unwrap();
+        assert_eq!(remembered(&r), None);
+
+        r.store
+            .put_cached(&DmPost::owner_only_run_key(dm.run_id), DmPost::VERSION, "1")
+            .unwrap();
+        r.exec.execute(&dm, &Approver::Policy).await.unwrap();
+        assert_eq!(remembered(&r), Some(DmPost::OwnerAnswer.encode()));
     }
 
     #[tokio::test(flavor = "current_thread")]
