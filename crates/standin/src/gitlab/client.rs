@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use super::http::{
     BodyLimit, HttpRequest, HttpResponse, Method, ReqwestTransport, Transport, check_status,
 };
-use super::neutralize_quick_actions;
+use super::{neutralize_quick_actions, strip_controls};
 use crate::model::{
     Actor, ChangedFile, Discussion, FailedJob, GitlabTodo, MrRef, Note, NoteTarget, Noteable,
     Pipeline, ProjectInfo, Timestamp, TodoAction, TodoTargetType,
@@ -1104,7 +1104,7 @@ impl GitlabApi for GitlabClient {
                     json!({
                         "source_branch": mr.source_branch,
                         "target_branch": mr.target_branch,
-                        "title": mr.title,
+                        "title": strip_controls(&mr.title),
                         "description": neutralize_quick_actions(&mr.description),
                         "remove_source_branch": true,
                     }),

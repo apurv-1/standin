@@ -202,6 +202,9 @@ The executor is plain Rust with one function per action kind.
 It holds the write credentials.
 Before acting it re-reads live state, and it refuses when the MR head moved or someone already answered.
 Slack posts set `unfurl_links` and `unfurl_media` to false, GitLab quick actions such as `/merge` are neutralized, and the em dash is replaced with a plain dash.
+Every GitLab note and MR description passes through one sanitizer before it is sent.
+It drops control characters other than newline and tab, so a hidden form feed or vertical tab cannot end a command line.
+It then escapes every line that starts with a slash command followed by any whitespace GitLab's parser accepts.
 
 ## Asking the owner
 

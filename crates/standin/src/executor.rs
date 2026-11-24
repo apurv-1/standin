@@ -870,7 +870,7 @@ mod tests {
         let out = neutralize_quick_actions(body);
         assert_eq!(
             out,
-            "\\/merge\n  \\/approve now\n\t\\/assign @x\n\\/close\r\nsee /merge here\n/usr/bin/env\n// note\n/ alone\n/x.y"
+            "\\/merge\n  \\/approve now\n\t\\/assign @x\n\\/close\nsee /merge here\n/usr/bin/env\n// note\n/ alone\n/x.y"
         );
         assert_eq!(neutralize_quick_actions("/MERGE"), "\\/MERGE");
         assert_eq!(neutralize_quick_actions(""), "");
@@ -1263,6 +1263,25 @@ mod tests {
         r.exec.execute(&p, &tap()).await.unwrap();
         assert_eq!(r.gitlab.log().len(), 1);
         assert!(r.gitlab.log()[0].starts_with("create_note Issue g/r8 on it"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn notes_cannot_hide_a_quick_action_behind_a_form_feed() {
+        let r = rig(FakeGitlab::default());
+        let p = proposal(
+            ActionKind::GitlabNote,
+            ActionTarget::GitlabIssue {
+                project: "g/r".into(),
+                iid: 8,
+                discussion_id: None,
+            },
+            Some("looks good\n/approve\u{c}\n/merge\u{b}"),
+        );
+        r.exec.execute(&p, &tap()).await.unwrap();
+        assert_eq!(
+            r.gitlab.log()[0],
+            format!("create_note Issue g/r8 looks good\n\\/approve\n\\/merge\n\n{AI_FOOTER}")
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -26,23 +26,52 @@ pub fn project_allowed(path: &str, prefixes: &[String]) -> bool {
     })
 }
 
-/// Escapes GitLab quick actions so a note or an MR description posts words only.
+/// Removes control characters that GitLab text never needs.
+///
+/// C0 controls other than newline and tab, DEL, and C1 controls are dropped. A carriage return
+/// becomes a newline, and "\r\n" becomes one newline. Form feed and vertical tab are dropped
+/// because GitLab's quick action parser treats them as whitespace, and Slack does not show them,
+/// so a hidden "/approve\u{c}" could otherwise reach GitLab as a command.
+pub fn strip_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    out.push('\n');
+                }
+            }
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Makes text safe to post to GitLab: strips control characters and escapes quick actions.
+///
+/// Every GitLab write of a note body or an MR description goes through this function.
 ///
 /// GitLab runs a line that starts with a quick action ("/approve", "/merge", "/assign @x") as a
 /// command of the author. This puts a backslash before the slash. Markdown renders "\/" as a
 /// plain slash, so readers see the same text.
 ///
-/// A line counts as a quick action when, after optional spaces or tabs, it has a slash, then one
-/// or more letters, digits, "_" or "-", then a space, a tab, or the end of the line. Paths such
-/// as "/usr/bin/env" and comments such as "// note" do not match and stay as they are.
+/// A line counts as a quick action when, after optional whitespace, it has a slash, then one or
+/// more letters, digits, "_" or "-", then whitespace or the end of the line. Whitespace here is
+/// every character Ruby's `\s` matches, which is what GitLab's command pattern uses: space, tab,
+/// carriage return, form feed and vertical tab. Paths such as "/usr/bin/env" and comments such
+/// as "// note" do not match and stay as they are.
 /// Running it twice gives the same text as running it once.
 pub fn neutralize_quick_actions(body: &str) -> String {
+    let body = strip_controls(body);
     let mut out = String::with_capacity(body.len() + 8);
     for (index, line) in body.split('\n').enumerate() {
         if index > 0 {
             out.push('\n');
         }
-        let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let indent_len = line.len() - line.trim_start_matches(is_ruby_space).len();
         let (indent, rest) = line.split_at(indent_len);
         if is_quick_action(rest) {
             out.push_str(indent);
@@ -53,6 +82,11 @@ pub fn neutralize_quick_actions(body: &str) -> String {
         }
     }
     out
+}
+
+/// The characters Ruby's `\s` matches, other than newline.
+fn is_ruby_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\u{b}' | '\u{c}')
 }
 
 /// True when `rest` starts with "/command" followed by whitespace or the end of the line.
@@ -67,11 +101,10 @@ fn is_quick_action(rest: &str) -> bool {
     if name_len == 0 {
         return false;
     }
-    // A carriage return also ends the line, so "/merge\r\n" is caught too.
-    matches!(
-        after_slash.as_bytes().get(name_len),
-        None | Some(b' ' | b'\t' | b'\r')
-    )
+    after_slash[name_len..]
+        .chars()
+        .next()
+        .is_none_or(is_ruby_space)
 }
 
 #[cfg(test)]
@@ -113,7 +146,24 @@ mod tests {
     fn tabs_crlf_and_names_with_dashes_are_caught() {
         assert_eq!(
             neutralize_quick_actions("\t/remove_source_branch\r\n/copy-metadata !1"),
-            "\t\\/remove_source_branch\r\n\\/copy-metadata !1"
+            "\t\\/remove_source_branch\n\\/copy-metadata !1"
+        );
+    }
+
+    #[test]
+    fn form_feed_and_vertical_tab_cannot_hide_a_command() {
+        // GitLab ends a command with Ruby's `\s`, which matches form feed and vertical tab.
+        assert_eq!(neutralize_quick_actions("/approve\u{c}"), "\\/approve");
+        assert_eq!(neutralize_quick_actions("/merge\u{b}\nok"), "\\/merge\nok");
+        assert_eq!(neutralize_quick_actions("\u{c}/merge now"), "\\/merge now");
+        assert_eq!(neutralize_quick_actions("hi\r/merge\u{7}"), "hi\n\\/merge");
+    }
+
+    #[test]
+    fn controls_are_stripped_but_text_is_kept() {
+        assert_eq!(
+            strip_controls("a\u{0}b\u{1b}[31mc\u{85}d\te\r\nf"),
+            "ab[31mcd\te\nf"
         );
     }
 
