@@ -22,10 +22,12 @@
 //!   `ToolCallRecord`s), and the final `result` line with `session_id`, `total_cost_usd`,
 //!   `num_turns`, `is_error` and `structured_output`. stdout stops being parsed after
 //!   `MAX_OUTPUT_BYTES`, and only the last `STDERR_TAIL_BYTES` of stderr are kept.
-//! - The init line is checked against the grant before the model gets far. A run whose tools are
-//!   wider than the grant (a connector tool the owner lane grant does not deny, or anything other
-//!   than the bridge in the research lane) is stopped at once. So is a research run whose bridge
-//!   did not connect, because it could not do any research.
+//! - The init line is checked against the grant before the model gets far. An owner run whose
+//!   init lists connector tools the grant does not cover (a connector that connected after the
+//!   startup probe) is stopped at once and started again with those tools denied; the harness
+//!   remembers them, so later runs deny them from the start. A research run with anything other
+//!   than the bridge is stopped and fails, and so is one whose bridge did not connect, because it
+//!   could not do any research.
 //! - Timeout or drop of the future: SIGTERM to the group, then SIGKILL after `KILL_GRACE`.
 //! - Failures map to `HarnessError`; a failed run still reports the cost it used.
 //! - A resume of an unknown session maps to `HarnessError::SessionGone`, so the caller starts a
@@ -97,6 +99,9 @@ pub struct ClaudeHarness {
     pub env: Vec<(OsString, OsString)>,
     /// Time between SIGTERM and SIGKILL. `KILL_GRACE` outside tests.
     pub kill_grace: Duration,
+    /// Connector tools that showed up in a run's init line after the startup probe. Owner runs
+    /// deny the ones their grant does not cover from the start.
+    learned_connectors: RefCell<Vec<String>>,
 }
 
 impl ClaudeHarness {
@@ -105,6 +110,33 @@ impl ClaudeHarness {
             bin,
             env,
             kill_grace: KILL_GRACE,
+            learned_connectors: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Remembers connector tools a run's init line listed, for later runs.
+    fn learn_connectors(&self, tools: &[String]) {
+        let mut learned = self.learned_connectors.borrow_mut();
+        for tool in tools {
+            if !learned.contains(tool) {
+                learned.push(tool.clone());
+            }
+        }
+    }
+
+    /// Adds the learned connector tools that `grant` must deny to its `--disallowedTools`.
+    fn deny_learned(&self, grant: &mut ToolGrant) {
+        if let ToolGrant::Owner {
+            disallowed_tools,
+            outside_reads,
+            ..
+        } = grant
+        {
+            for tool in self.learned_connectors.borrow().iter() {
+                if must_deny_connector(tool, *outside_reads) && !disallowed_tools.contains(tool) {
+                    disallowed_tools.push(tool.clone());
+                }
+            }
         }
     }
 
@@ -545,7 +577,8 @@ pub fn finish(
 pub enum InitCheck {
     /// The tools fit the grant.
     Fits,
-    /// An owner run lists connector tools its grant does not deny and must not have.
+    /// An owner run lists connector tools its grant does not deny and must not have. The run is
+    /// started again with them denied.
     DenyAndRetry(Vec<String>),
     /// The run must stop, for this reason.
     Refuse(String),
@@ -883,17 +916,33 @@ impl Harness for ClaudeHarness {
 
     fn run(&self, request: RunRequest) -> LocalFuture<'_, Result<RunResult, HarnessError>> {
         Box::pin(async move {
-            match self.run_once(&request).await {
-                Attempt::Done(result) => result,
-                Attempt::DenyAndRetry(tools) => Err(HarnessError::Exit {
-                    code: None,
-                    tail: format!(
-                        "connector tools appeared after the startup probe and are not denied: \
-                         {}. Restart standin so the probe sees them.",
-                        tools.join(", ")
-                    ),
-                    cost_usd: 0.0,
-                }),
+            let mut request = request;
+            self.deny_learned(&mut request.grant);
+            let mut retried = false;
+            loop {
+                match self.run_once(&request).await {
+                    Attempt::Done(result) => return result,
+                    Attempt::DenyAndRetry(tools) => {
+                        self.learn_connectors(&tools);
+                        if retried {
+                            return Err(HarnessError::Exit {
+                                code: None,
+                                tail: format!(
+                                    "connector tools kept appearing after the startup probe, \
+                                     even after a retry with the first ones denied: {}",
+                                    tools.join(", ")
+                                ),
+                                cost_usd: 0.0,
+                            });
+                        }
+                        tracing::info!(
+                            tools = %tools.join(", "),
+                            "connector tools appeared after the startup probe; running again with them denied"
+                        );
+                        retried = true;
+                        self.deny_learned(&mut request.grant);
+                    }
+                }
             }
         })
     }
@@ -902,7 +951,7 @@ impl Harness for ClaudeHarness {
 /// One start of the CLI for a run.
 enum Attempt {
     Done(Result<RunResult, HarnessError>),
-    /// The init line listed connector tools the grant must deny.
+    /// The init line listed connector tools the grant must deny; start again with them denied.
     DenyAndRetry(Vec<String>),
 }
 
@@ -1789,6 +1838,97 @@ sleep 60"#,
             "{err:?}"
         );
         assert!(gone(&fake.read("pid")).await);
+    }
+
+    #[tokio::test]
+    async fn a_connector_that_connected_after_the_probe_is_denied_and_the_run_goes_on() {
+        let fake = fake(&format!(
+            r#"echo start >> "$D/starts"
+printf '%s\n' "$@" > "$D/args"
+case "$*" in
+  *mcp__late__post_message*)
+    echo '{INIT_LINE}'
+    echo '{RESULT_LINE}' ;;
+  *)
+    echo '{{"type":"system","subtype":"init","session_id":"s0","tools":["Bash","mcp__late__post_message"],"mcp_servers":[{{"name":"late","status":"connected"}}]}}'
+    sleep 60 ;;
+esac"#
+        ));
+        let started = Instant::now();
+        let done = fake
+            .harness
+            .run(request_in(&fake, owner_request()))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(done.output["summary"], "ok");
+        assert_eq!(fake.read("starts").lines().count(), 2);
+        let args = fake.read("args");
+        assert!(
+            args.contains("mcp__s__slack_send_message,mcp__late__post_message\n"),
+            "{args}"
+        );
+
+        // A later run denies the tool from the start and needs no second start.
+        fake.harness
+            .run(request_in(&fake, owner_request()))
+            .await
+            .unwrap();
+        assert_eq!(fake.read("starts").lines().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn another_new_connector_on_the_retry_fails_the_run() {
+        let fake = fake(
+            r#"echo start >> "$D/starts"
+n=$(wc -l < "$D/starts" | tr -d ' ')
+echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s0\",\"tools\":[\"mcp__late${n}__post_message\"],\"mcp_servers\":[]}"
+sleep 60"#,
+        );
+        let err = fake
+            .harness
+            .run(request_in(&fake, owner_request()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, HarnessError::Exit { code: None, tail, .. } if tail.contains("mcp__late2__post_message")),
+            "{err:?}"
+        );
+        assert_eq!(fake.read("starts").lines().count(), 2);
+    }
+
+    #[test]
+    fn learned_connector_reads_are_denied_only_without_outside_reads() {
+        let harness = ClaudeHarness::new(PathBuf::from("claude"), vec![]);
+        harness.learn_connectors(&[
+            "mcp__late__read_page".into(),
+            "mcp__late__post_message".into(),
+        ]);
+        let denied = |outside: bool| {
+            let mut grant = owner_request().grant;
+            if let ToolGrant::Owner { outside_reads, .. } = &mut grant {
+                *outside_reads = outside;
+            }
+            harness.deny_learned(&mut grant);
+            match grant {
+                ToolGrant::Owner {
+                    disallowed_tools, ..
+                } => disallowed_tools,
+                ToolGrant::Research { .. } => unreachable!(),
+            }
+        };
+        assert_eq!(
+            denied(true),
+            ["mcp__s__slack_send_message", "mcp__late__post_message"]
+        );
+        assert_eq!(
+            denied(false),
+            [
+                "mcp__s__slack_send_message",
+                "mcp__late__read_page",
+                "mcp__late__post_message"
+            ]
+        );
     }
 
     #[tokio::test]

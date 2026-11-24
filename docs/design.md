@@ -139,6 +139,9 @@ For the owner's own requests.
   At startup standin asks the CLI for the tool list (the `system/init` line, before any model call) and builds an allowlist from names matching `search|read|get|list|fetch|view|query|lookup|describe|history`.
   Every other connector tool, such as send, post, create, update or delete, is denied with `--disallowedTools`.
   Outward writes go through proposals instead.
+- A connector that was not connected during the startup probe does not break later runs.
+  When a run's init line lists connector tools that its grant does not deny and must not have, standin stops the run before the model works and starts it once more with those tools denied.
+  The harness remembers them, so later runs deny them from the start.
 - Its answer to the owner is posted in the owner's DM without asking, because that is standin talking to the owner.
 
 ### Research lane: a read-only session
