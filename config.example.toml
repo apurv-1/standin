@@ -1,0 +1,100 @@
+# standin configuration.
+#
+# Copy this file to config.toml in the standin home:
+#   macOS:  ~/Library/Application Support/Standin/config.toml
+#   Linux:  $XDG_CONFIG_HOME/standin/config.toml or ~/.config/standin/config.toml
+#   or the folder named by STANDIN_HOME, when that is set.
+#
+# Only [owner] is required. Every other value shown here is the default, so you can delete any
+# line you do not want to change. An unknown key is an error, so a typo never falls back to a
+# default silently.
+#
+# Tokens never go in this file. standin reads them from the macOS Keychain (service "standin",
+# set them with `standin install`) or from the .env file next to this one:
+#   SLACK_BOT_TOKEN=xoxb-...
+#   SLACK_APP_TOKEN=xapp-...
+#   SLACK_USER_TOKEN=xoxp-...
+#   GITLAB_TOKEN=...          (optional; leave it out for a Slack-only setup)
+
+# The folder that holds your own checkouts, so your requests can find a repository by name.
+# TOML needs this line above the first [table] header.
+# work_dir = "~/code"
+
+# Who standin works for. Only messages from this person, in the DM with the bot, are instructions.
+[owner]
+# Your Slack member id: profile, three dots, "Copy member ID".
+slack_user_id = "U0000000000"
+# Your Slack workspace id. It starts with T.
+slack_team_id = "T0000000000"
+# Your GitLab username. When left out, standin asks GitLab at startup.
+# gitlab_username = "jdoe"
+
+[slack]
+# User groups whose mentions count as mentions of you, for example ["S012ABC"].
+group_ids = []
+
+[gitlab]
+# Host only, without https:// or a path. Set it to "" to turn GitLab off.
+host = "gitlab.com"
+# Project path prefixes standin may act on, for example ["mygroup/"]. Empty means every project
+# your token can see.
+projects = []
+
+[trust]
+# Slack member ids and GitLab usernames whose requests get a higher priority. They still never
+# instruct standin; only you do.
+people = []
+
+[poll]
+# The Slack socket delivers mentions within a second. This sweep catches anything missed while
+# the socket was down or the Mac was asleep.
+slack_sweep_minutes = 30
+slack_sweep_lookback_hours = 24
+# GitLab cannot push to a laptop, so standin polls it.
+gitlab_minutes = 10
+
+# Model and effort for your own requests, which run with your normal Claude setup.
+[models.owner]
+model = "claude-opus-5-5"
+effort = "medium" # low, medium, high, xhigh or max
+
+# Model and effort for everyone else's messages, which run read-only.
+[models.research]
+model = "claude-opus-5-5"
+effort = "medium"
+
+[limits]
+# Claude runs at once. Your own requests always go first.
+parallel_runs = 2
+# The most one run may spend, per lane, in US dollars.
+owner_run_usd = 5.0
+research_run_usd = 2.0
+# A conversation starts a fresh Claude session once its session has cost this much.
+session_usd = 10.0
+# Caps per rolling 24 hours. standin pauses and tells you when one is reached.
+daily_usd = 50.0
+runs_per_day = 200
+# A run is stopped after this many minutes.
+run_timeout_minutes = 15
+
+[policy]
+# Changes to the default policy, one action per line: "auto", "ask" or "refuse".
+# Any action may be made stricter. Only push_standin_branch may be loosened, to "auto".
+# Posts in Slack as you always wait for your tap, and merge, delete, force_push and
+# change_settings are always refused.
+# push_standin_branch = "auto"
+# gitlab_note = "refuse"
+
+[power]
+# Stop the Mac from idling into sleep: "on_power" (only on AC power), "always" or "never".
+# A locked screen is fine either way. Closing the lid still sleeps the Mac.
+keep_awake = "on_power"
+
+[style]
+# How standin writes to you in the DM: "caveman" (terse) or "plain". Text posted to other
+# people is always plain.
+owner_replies = "caveman"
+
+[git]
+# SSH public key that signs commits standin makes. Leave it out for unsigned commits.
+# signing_key = "~/.ssh/id_ed25519.pub"
