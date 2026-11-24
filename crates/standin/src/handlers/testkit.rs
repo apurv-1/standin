@@ -693,6 +693,9 @@ impl Store for FakeStore {
             .cloned()
             .collect())
     }
+    fn prune_before(&self, _cutoff: Timestamp) -> Result<u64, StoreError> {
+        not_faked("prune_before")
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -399,6 +399,10 @@ pub struct LimitsConfig {
     /// A run is killed after this many minutes. Default 15.
     #[serde(default = "default_run_timeout_minutes")]
     pub run_timeout_minutes: u32,
+    /// Conversations, runs and cache entries older than this many days are deleted, along with
+    /// Claude's transcripts for standin's runs. The audit log is kept. Default 30.
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
 }
 
 fn default_parallel_runs() -> u32 {
@@ -422,6 +426,9 @@ fn default_runs_per_day() -> u32 {
 fn default_run_timeout_minutes() -> u32 {
     15
 }
+fn default_retention_days() -> u32 {
+    30
+}
 
 impl Default for LimitsConfig {
     fn default() -> Self {
@@ -433,6 +440,7 @@ impl Default for LimitsConfig {
             daily_usd: default_daily_usd(),
             runs_per_day: default_runs_per_day(),
             run_timeout_minutes: default_run_timeout_minutes(),
+            retention_days: default_retention_days(),
         }
     }
 }
@@ -646,6 +654,7 @@ const LIMITS_KEYS: &[&str] = &[
     "daily_usd",
     "runs_per_day",
     "run_timeout_minutes",
+    "retention_days",
 ];
 const POWER_KEYS: &[&str] = &["keep_awake"];
 const STYLE_KEYS: &[&str] = &["owner_replies"];
@@ -901,6 +910,9 @@ impl Reader<'_> {
             run_timeout_minutes: self
                 .whole(limits, "limits", "run_timeout_minutes")
                 .unwrap_or(d.run_timeout_minutes),
+            retention_days: self
+                .whole(limits, "limits", "retention_days")
+                .unwrap_or(d.retention_days),
         };
 
         let policy = self.section(root, "", "policy", ACTION_KINDS);
@@ -1135,6 +1147,15 @@ fn check(config: &Config) -> Vec<Problem> {
         add(
             "limits.run_timeout_minutes",
             "must be a whole number from 1 to 1440".into(),
+        );
+    }
+    // A Slack sweep looks back up to `MAX_SWEEP_CATCH_UP_DAYS`. Events must outlive that window,
+    // or a sweep would find them again as new.
+    let min_days = crate::slack::intake::MAX_SWEEP_CATCH_UP_DAYS as u32 + 1;
+    if !(min_days..=3650).contains(&limits.retention_days) {
+        add(
+            "limits.retention_days",
+            format!("must be a whole number from {min_days} to 3650"),
         );
     }
     if limits.runs_per_day < 1 {
@@ -1414,6 +1435,7 @@ mod tests {
         assert_eq!(config.limits.daily_usd, 40.0);
         assert_eq!(config.limits.runs_per_day, 150);
         assert_eq!(config.limits.run_timeout_minutes, 20);
+        assert_eq!(config.limits.retention_days, 60);
         assert_eq!(
             config.policy.overrides,
             BTreeMap::from([
@@ -1677,6 +1699,18 @@ mod tests {
                 "limits.session_usd must be a number above 0",
                 "work_dir must be an absolute path or start with \"~/\"",
             ]
+        );
+    }
+
+    #[test]
+    fn retention_must_outlive_the_slack_sweep_window() {
+        let mut config = parse(MINIMAL, home()).unwrap();
+        config.limits.retention_days = 8;
+        assert!(validate(&config).is_empty());
+        config.limits.retention_days = 7;
+        assert_eq!(
+            validate(&config),
+            ["limits.retention_days must be a whole number from 8 to 3650"]
         );
     }
 

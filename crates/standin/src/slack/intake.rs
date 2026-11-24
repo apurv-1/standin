@@ -688,6 +688,9 @@ mod tests {
             fn recent_audit(&self, _: usize) -> Result<Vec<AuditEntry>, StoreError> {
                 unimplemented!("{UNUSED}")
             }
+            fn prune_before(&self, _: Timestamp) -> Result<u64, StoreError> {
+                unimplemented!("{UNUSED}")
+            }
         }
     }
     use fake_store::FakeStore;

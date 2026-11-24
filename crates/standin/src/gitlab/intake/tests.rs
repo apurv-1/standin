@@ -413,6 +413,10 @@ impl Store for FakeStore {
     fn recent_audit(&self, _limit: usize) -> Result<Vec<AuditEntry>, StoreError> {
         unreachable!()
     }
+
+    fn prune_before(&self, _cutoff: Timestamp) -> Result<u64, StoreError> {
+        unreachable!()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

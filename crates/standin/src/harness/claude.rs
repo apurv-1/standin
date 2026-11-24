@@ -186,6 +186,25 @@ impl ClaudeHarness {
     }
 }
 
+/// Where Claude keeps its transcripts: `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`.
+/// `env` returns the value of a variable, or `None` when it is unset or empty.
+pub fn projects_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let config_dir = env("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|home| Path::new(&home).join(".claude")))?;
+    Some(config_dir.join("projects"))
+}
+
+/// The folder Claude keeps a working directory's transcripts in, under `projects_dir`. Claude
+/// turns every character that is not an ASCII letter or digit into `-`. It shortens names longer
+/// than 200 characters and adds a hash, which this does not reproduce.
+pub fn transcript_dir_name(cwd: &Path) -> String {
+    cwd.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
 /// Keeps only `ENV_ALLOWLIST` variables.
 pub fn scrub_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
     vars.filter(|(key, _)| key.to_str().is_some_and(|key| ENV_ALLOWLIST.contains(&key)))
@@ -1120,6 +1139,35 @@ mod tests {
         assert_eq!(resolve_bin(Some(OsString::new()), Some(config)), config);
         assert_eq!(resolve_bin(None, Some(config)), config);
         assert_eq!(resolve_bin(None, None), Path::new("claude"));
+    }
+
+    #[test]
+    fn transcripts_live_under_the_claude_config_dir() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        assert_eq!(
+            projects_dir(&env(&[("HOME", "/Users/me")])),
+            Some(PathBuf::from("/Users/me/.claude/projects"))
+        );
+        assert_eq!(
+            projects_dir(&env(&[
+                ("HOME", "/Users/me"),
+                ("CLAUDE_CONFIG_DIR", "/cfg")
+            ])),
+            Some(PathBuf::from("/cfg/projects"))
+        );
+        assert_eq!(projects_dir(&env(&[])), None);
+        assert_eq!(
+            transcript_dir_name(Path::new(
+                "/Users/me/Library/Application Support/Standin/state/runs/ace0-d4a6"
+            )),
+            "-Users-me-Library-Application-Support-Standin-state-runs-ace0-d4a6"
+        );
     }
     use super::*;
     use crate::model::{ConversationKey, Effort, Lane, ModelSpec};

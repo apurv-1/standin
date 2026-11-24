@@ -111,6 +111,9 @@ Owner lane work always goes first.
 Work that finds its conversation busy with a follow-up is put back for half a minute, and that does not count as one of its tries.
 Everything else waits in SQLite, not in memory.
 Every run marks its working directory as used, and hourly cleanup removes only directories unused for 48 hours, so a live session never loses its directory.
+The same hourly cleanup removes Claude's transcript folders in `~/.claude/projects` for run and worktree directories that are gone, once those folders are also 48 hours old.
+It also deletes idle conversations, with their events and proposals, and run records once they are older than `limits.retention_days`, which defaults to 30.
+The audit table is never pruned.
 
 ## Context pack
 

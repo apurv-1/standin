@@ -17,6 +17,9 @@
 //! - `audit`: append-only. No UPDATE or DELETE statement ever touches it, and two triggers reject
 //!   any that tries.
 //!
+//! `prune_before` deletes idle conversations, with their events and proposals, and runs and cache
+//! entries, once they are older than `limits.retention_days`. The audit table is kept forever.
+//!
 //! Rules ported from v1 `src/store.ts`:
 //! - Times are stored as RFC 3339 UTC text with nine fraction digits. Every stored time has the
 //!   same width, so comparing the text compares the instants.
@@ -1149,6 +1152,41 @@ impl Store for SqliteStore {
         }
         Ok(out)
     }
+
+    fn prune_before(&self, cutoff: Timestamp) -> Result<u64, StoreError> {
+        let cutoff = ts(cutoff);
+        let tx = self.immediate()?;
+        let keys: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT key FROM conversations c
+                 WHERE c.state = 'idle' AND c.last_event_at < ?1
+                   AND NOT EXISTS (SELECT 1 FROM events e
+                                   WHERE e.conversation = c.key
+                                     AND e.status IN ('new', 'processing'))
+                   AND NOT EXISTS (SELECT 1 FROM proposals p
+                                   WHERE p.conversation = c.key
+                                     AND p.status IN ('pending', 'approved'))",
+            )?;
+            stmt.query_map([&cutoff], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        // Children first, because foreign keys are on.
+        for key in &keys {
+            tx.execute(
+                "DELETE FROM proposal_events WHERE proposal_id IN
+                   (SELECT id FROM proposals WHERE conversation = ?1)
+                 OR event_id IN (SELECT id FROM events WHERE conversation = ?1)",
+                [key],
+            )?;
+            tx.execute("DELETE FROM proposals WHERE conversation = ?1", [key])?;
+            tx.execute("DELETE FROM events WHERE conversation = ?1", [key])?;
+            tx.execute("DELETE FROM conversations WHERE key = ?1", [key])?;
+        }
+        tx.execute("DELETE FROM runs WHERE finished_at < ?1", [&cutoff])?;
+        tx.execute("DELETE FROM cache WHERE updated_at < ?1", [&cutoff])?;
+        tx.commit()?;
+        Ok(keys.len() as u64)
+    }
 }
 
 impl SqliteStore {
@@ -1585,6 +1623,7 @@ mod tests {
         assert_eq!(name(&Trust::Owner).unwrap(), "owner");
         assert_eq!(name(&Trust::Trusted).unwrap(), "trusted");
         assert_eq!(name(&ProposalStatus::Pending).unwrap(), "pending");
+        assert_eq!(name(&ProposalStatus::Approved).unwrap(), "approved");
         assert_eq!(name(&ProposalStatus::Superseded).unwrap(), "superseded");
         assert_eq!(name(&ProposalStatus::Expired).unwrap(), "expired");
         assert!(from_name::<EventStatus>("bogus", "event status").is_err());
@@ -2748,6 +2787,77 @@ mod tests {
             store.cached(key, "sha2").unwrap().as_deref(),
             Some("pack two")
         );
+    }
+
+    #[test]
+    fn prune_deletes_old_idle_history_and_keeps_open_work_and_the_audit() {
+        let store = mem();
+        // Old and settled: its event, its rejected proposal and the link between them go.
+        let old = skip(&store, event("old", thread("1.0"), Trust::Other, 10), 10);
+        let rejected = store
+            .insert_proposal(proposal(
+                thread("1.0"),
+                Uuid::new_v4(),
+                vec![old.id],
+                PolicyDecision::Ask,
+            ))
+            .unwrap();
+        assert!(
+            store
+                .transition_proposal(
+                    rejected.id,
+                    ProposalStatus::Pending,
+                    ProposalStatus::Rejected,
+                    None
+                )
+                .unwrap()
+        );
+        // Old, but its card still waits for a tap.
+        skip(&store, event("card", thread("2.0"), Trust::Other, 10), 10);
+        let pending = store
+            .insert_proposal(proposal(
+                thread("2.0"),
+                Uuid::new_v4(),
+                vec![],
+                PolicyDecision::Ask,
+            ))
+            .unwrap();
+        // Old, but its event still waits to run.
+        add(&store, event("waiting", mr(), Trust::Other, 10), 10);
+        // Recent.
+        skip(&store, event("new", thread("3.0"), Trust::Other, 500), 500);
+        store.record_run(&run(0.5, 100)).unwrap();
+        store.record_run(&run(0.25, 1000)).unwrap();
+        store.append_audit(&audit("kept", 10)).unwrap();
+
+        assert_eq!(store.prune_before(at(200)).unwrap(), 1);
+
+        assert!(store.conversation(&thread("1.0")).unwrap().is_none());
+        assert!(!store.has_event(&EventKey("old".into())).unwrap());
+        assert!(store.proposal(rejected.id).unwrap().is_none());
+        assert!(store.conversation(&thread("2.0")).unwrap().is_some());
+        assert!(store.proposal(pending.id).unwrap().is_some());
+        assert!(store.conversation(&mr()).unwrap().is_some());
+        assert!(store.conversation(&thread("3.0")).unwrap().is_some());
+        let usage = store.usage_since(at(0)).unwrap();
+        assert_eq!((usage.runs, usage.cost_usd), (1, 0.25));
+        assert_eq!(store.recent_audit(10).unwrap().len(), 1);
+        // Running it again finds nothing more.
+        assert_eq!(store.prune_before(at(200)).unwrap(), 0);
+    }
+
+    #[test]
+    fn prune_deletes_cache_entries_written_before_the_cutoff() {
+        let store = mem();
+        store.put_cached("pack", "v1", "text").unwrap();
+        store
+            .prune_before(Utc::now() - chrono::Duration::days(1))
+            .unwrap();
+        assert!(store.cached("pack", "v1").unwrap().is_some());
+        store
+            .prune_before(Utc::now() + chrono::Duration::days(1))
+            .unwrap();
+        assert!(store.cached("pack", "v1").unwrap().is_none());
     }
 
     #[test]

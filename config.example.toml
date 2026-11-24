@@ -85,6 +85,9 @@ daily_usd = 50.0
 runs_per_day = 200
 # A run is stopped after this many minutes.
 run_timeout_minutes = 15
+# Conversations and run records older than this many days are deleted, along with Claude's
+# transcripts of standin's runs. The audit log is kept forever.
+retention_days = 30
 
 [policy]
 # Changes to the default policy, one action per line: "auto", "ask" or "refuse".

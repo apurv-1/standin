@@ -449,6 +449,7 @@ async fn start() -> World {
             bot_user_id: BOT.into(),
             gitlab_username: Some("owner".into()),
         },
+        claude_projects: Some(paths.home.join("claude-projects")),
     };
     let (stop, stop_rx) = watch::channel(false);
     let daemon = Daemon::start(parts, stop_rx).await.expect("daemon starts");

@@ -38,6 +38,7 @@ session_usd = 8.0
 daily_usd = 40.0
 runs_per_day = 150
 run_timeout_minutes = 20
+retention_days = 60
 
 [policy]
 push_standin_branch = "auto"

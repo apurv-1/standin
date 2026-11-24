@@ -96,6 +96,9 @@ pub struct Parts {
     /// This binary, for the MCP config that starts `standin mcp-read`.
     pub exe: PathBuf,
     pub identity: Identity,
+    /// Claude's transcript folders, so cleanup can remove those of deleted run directories.
+    /// `None` when it cannot be found.
+    pub claude_projects: Option<PathBuf>,
 }
 
 /// The running daemon.
@@ -113,6 +116,7 @@ pub struct Daemon {
     deps: HandlerDeps,
     identity: Identity,
     intake: IntakeContext,
+    claude_projects: Option<PathBuf>,
     /// Wakes the scheduler when work may have become due.
     wake: Notify,
     /// Runs and follow-ups in progress.
@@ -182,6 +186,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         clock: Rc::new(crate::traits::SystemClock),
         exe: std::env::current_exe().context("could not find the standin binary")?,
         identity,
+        claude_projects: crate::harness::claude::projects_dir(&|name| {
+            std::env::var(name).ok().filter(|value| !value.is_empty())
+        }),
     };
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -386,6 +393,7 @@ impl Daemon {
             clock,
             exe,
             identity,
+            claude_projects,
         } = parts;
         let reads: Rc<dyn ReadTable> = Rc::new(DaemonReadTable::new(
             slack.clone(),
@@ -440,6 +448,7 @@ impl Daemon {
             deps,
             identity,
             intake,
+            claude_projects,
             wake: Notify::new(),
             running: Cell::new(0),
             follow_ups_waiting: Cell::new(0),
@@ -716,7 +725,25 @@ impl Daemon {
                 self.redraw(&proposal.conversation).await;
             }
         }
-        self.clean_dirs(&pending).await;
+        self.clean_up(&pending).await;
+    }
+
+    /// Removes what nothing needs any more: stale directories, Claude's transcripts of the
+    /// directories that are gone, and stored history past `limits.retention_days`.
+    async fn clean_up(&self, pending: &[Proposal]) {
+        self.clean_dirs(pending).await;
+        if let Some(projects) = &self.claude_projects {
+            remove_orphan_transcripts(projects, &[&self.paths.runs_dir, &self.paths.worktrees_dir]);
+        }
+        let days = i64::from(self.config.limits.retention_days);
+        match self
+            .store
+            .prune_before(self.now() - chrono::Duration::days(days))
+        {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(conversations = n, "deleted history past its retention"),
+            Err(err) => tracing::warn!(error = %err, "could not delete old history"),
+        }
     }
 
     /// Removes worktrees and run directories nothing needs: not a pending change, and untouched
@@ -763,10 +790,48 @@ impl Daemon {
                 .store
                 .proposals_with_status(ProposalStatus::Pending)
                 .unwrap_or_default();
-            self.clean_dirs(&pending).await;
+            self.clean_up(&pending).await;
         }
         self.wake.notify_one();
     }
+}
+
+/// Removes the folders in Claude's `projects` directory that hold transcripts of a directory
+/// under one of `parents` that no longer exists. A folder changed within `STALE_DIR_AFTER` is
+/// kept, so a transcript whose name Claude shortened is never taken for an orphan while in use.
+fn remove_orphan_transcripts(projects: &Path, parents: &[&Path]) {
+    use crate::harness::claude::transcript_dir_name;
+    let Ok(folders) = std::fs::read_dir(projects) else {
+        return;
+    };
+    let prefixes: Vec<String> = parents
+        .iter()
+        .map(|parent| format!("{}-", transcript_dir_name(parent)))
+        .collect();
+    let live: Vec<String> = parents
+        .iter()
+        .filter_map(|parent| std::fs::read_dir(parent).ok())
+        .flat_map(|entries| entries.flatten())
+        .map(|entry| transcript_dir_name(&entry.path()))
+        .collect();
+    let recent: HashSet<PathBuf> = recent_entries(projects).into_iter().collect();
+    for folder in folders.flatten() {
+        let name = folder.file_name().to_string_lossy().into_owned();
+        let path = folder.path();
+        let ours = prefixes.iter().any(|prefix| name.starts_with(prefix));
+        let in_use = live
+            .iter()
+            .any(|dir| name == *dir || name.starts_with(&format!("{dir}-")));
+        if ours && !in_use && !recent.contains(&path) && !changed_recently(&path) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// True when anything directly inside `dir` changed within `STALE_DIR_AFTER`. Claude appends to
+/// a session's transcript file, which leaves the folder's own time alone.
+fn changed_recently(dir: &Path) -> bool {
+    !recent_entries(dir).is_empty()
 }
 
 /// Entries of `dir` modified within `STALE_DIR_AFTER`.
@@ -1935,6 +2000,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleanup_removes_only_stale_transcripts_of_deleted_run_directories() {
+        use crate::harness::claude::transcript_dir_name;
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("state/runs");
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(runs.join("live")).unwrap();
+        let old = std::time::SystemTime::now() - STALE_DIR_AFTER - Duration::from_secs(60);
+        let folder = |name: String, stale: bool| {
+            let path = projects.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            let file = path.join("session.jsonl");
+            std::fs::write(&file, "{}").unwrap();
+            if stale {
+                for p in [&file, &path] {
+                    std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+                }
+            }
+            path
+        };
+        let live = folder(transcript_dir_name(&runs.join("live")), true);
+        let gone = folder(transcript_dir_name(&runs.join("gone")), true);
+        let busy = folder(transcript_dir_name(&runs.join("busy")), false);
+        let other = folder("-Users-me-code-app".into(), true);
+
+        remove_orphan_transcripts(&projects, &[&runs]);
+
+        assert!(live.exists(), "its run directory still exists");
+        assert!(!gone.exists(), "its run directory is gone and it is stale");
+        assert!(busy.exists(), "it changed recently");
+        assert!(other.exists(), "it is not standin's");
+    }
+
+    #[test]
     fn pause_reasons_read_every_source() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
@@ -2027,6 +2125,7 @@ mod tests {
                 bot_user_id: "UBOT".into(),
                 gitlab_username: None,
             },
+            claude_projects: Some(dir.path().join("claude-projects")),
         };
         let daemon = Rc::new(Daemon::assemble(
             parts,
