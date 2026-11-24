@@ -837,6 +837,37 @@ async fn the_cursor_waits_for_running_pipelines_and_stale_heads() {
 }
 
 #[tokio::test]
+async fn a_fresh_push_without_a_pipeline_yet_holds_the_cursor() {
+    let api = FakeGitlab::default();
+    {
+        let mut mrs = api.mrs.borrow_mut();
+        // No CI at all: settled long ago.
+        mrs.push(mr(1, "2026-11-24T09:00:00Z"));
+        // Pushed seconds before the poll; GitLab has not created the pipeline yet.
+        mrs.push(mr(2, "2026-11-24T11:59:50Z"));
+    }
+    let store = baselined();
+    poll(&api, &store, &ctx(), now()).await.unwrap();
+    assert_eq!(
+        store.cursor_value(MRS_CURSOR).as_deref(),
+        Some("2026-11-24T11:59:49.999Z")
+    );
+
+    // The pipeline appears and fails without touching the MR. The next poll still sees it.
+    api.pipelines
+        .borrow_mut()
+        .insert(2, pipeline(8, "failed", "sha2"));
+    api.jobs.borrow_mut().insert(8, vec![job(1)]);
+    let later = now() + chrono::Duration::minutes(10);
+    let report = poll(&api, &store, &ctx(), later).await.unwrap();
+    assert_eq!(report.inserted, 1);
+    assert_eq!(
+        store.cursor_value(MRS_CURSOR).as_deref(),
+        Some("2026-11-24T11:59:50.000Z")
+    );
+}
+
+#[tokio::test]
 async fn one_failing_mr_does_not_stop_the_others() {
     let api = FakeGitlab::default();
     {

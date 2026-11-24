@@ -61,6 +61,7 @@ GitLab can only push to a public URL, which a laptop does not have, so standin p
 - `GET /todos?state=pending` covers mentions, direct addresses, review requests, assignments and failed builds in one call.
 - `GET /merge_requests?scope=created_by_me&state=opened&updated_after=…` finds the owner's MRs that changed.
   Discussions and pipelines are fetched only for those.
+  The cursor stays before an MR whose pipeline is still running, and before an MR changed in the last 30 minutes whose head has no pipeline yet, so a pipeline GitLab creates a few seconds after a push is still seen when it fails.
 - The first poll records everything that already exists as skipped, so standin never works through an old backlog.
 
 When `gitlab.projects` is set, one check decides which projects standin may touch, and the intake, the context reads, the workspace, proposal validation and the bridge all use it.

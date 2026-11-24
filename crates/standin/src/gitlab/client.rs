@@ -858,6 +858,9 @@ impl GitlabApi for GitlabClient {
     /// The head pipeline from the MR detail. Its `sha` is the MR head it belongs to, not the
     /// pipeline's own sha: for merged results and merge train pipelines that is a temporary
     /// merge commit, so staleness must be checked against the MR head (as v1 did).
+    ///
+    /// A plain branch pipeline runs on the commit itself. When its own sha is not the MR head, it
+    /// belongs to an earlier push whose successor has no pipeline yet, so this returns `None`.
     fn head_pipeline<'a>(
         &'a self,
         project: &'a str,
@@ -868,10 +871,19 @@ impl GitlabApi for GitlabClient {
             let Some(pipeline) = detail.get("head_pipeline").filter(|p| p.is_object()) else {
                 return Ok(None);
             };
+            let head = str_field(&detail, "sha", "merge_request")?;
+            let branch_pipeline = pipeline
+                .get("ref")
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.starts_with("refs/"));
+            let own_sha = pipeline.get("sha").and_then(Value::as_str);
+            if branch_pipeline && own_sha.is_some_and(|sha| sha != head) {
+                return Ok(None);
+            }
             Ok(Some(Pipeline {
                 id: u64_field(pipeline, "id", "head_pipeline")?,
                 status: str_field(pipeline, "status", "head_pipeline")?.to_owned(),
-                sha: str_field(&detail, "sha", "merge_request")?.to_owned(),
+                sha: head.to_owned(),
                 web_url: str_field(pipeline, "web_url", "head_pipeline")?.to_owned(),
             }))
         })

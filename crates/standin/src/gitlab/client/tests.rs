@@ -634,6 +634,26 @@ async fn head_pipeline_uses_the_mr_head() {
     none["head_pipeline"] = Value::Null;
     http.get("projects/7/merge_requests/1", none);
     assert!(client(&http).head_pipeline("7", 1).await.unwrap().is_none());
+
+    // A branch pipeline of an earlier push is not the head's pipeline.
+    let http = FakeHttp::default();
+    let mut stale = mr_json(7, "group/repo", 1);
+    stale["head_pipeline"] = json!({
+        "id": 98, "status": "success", "sha": "older", "ref": "feature", "web_url": "https://p/98"
+    });
+    http.get("projects/7/merge_requests/1", stale);
+    assert!(client(&http).head_pipeline("7", 1).await.unwrap().is_none());
+
+    // A merged results pipeline runs on a merge commit and still counts.
+    let http = FakeHttp::default();
+    let mut merged = mr_json(7, "group/repo", 1);
+    merged["head_pipeline"] = json!({
+        "id": 97, "status": "running", "sha": "merge-commit",
+        "ref": "refs/merge-requests/1/merge", "web_url": "https://p/97"
+    });
+    http.get("projects/7/merge_requests/1", merged);
+    let pipeline = client(&http).head_pipeline("7", 1).await.unwrap().unwrap();
+    assert_eq!((pipeline.id, pipeline.sha.as_str()), (97, "abc123"));
 }
 
 #[tokio::test]

@@ -50,6 +50,11 @@ pub const BASELINE_CURSOR: &str = "gitlab_baseline_done";
 /// `<project>!<iid>`. GitLab note ids only grow.
 pub const SEEN_NOTE_CURSOR_PREFIX: &str = "gitlab_mr_seen_note:";
 
+/// How long after an MR changed a missing head pipeline still counts as "not created yet".
+/// GitLab creates the pipeline a few seconds after a push, so a poll that lands in between keeps
+/// the cursor before the MR and looks again. An MR in a project without CI settles after this.
+const PIPELINE_START_GRACE_MINUTES: i64 = 30;
+
 /// Pipeline statuses that can still turn into "failed".
 const UNFINISHED_PIPELINE: [&str; 6] = [
     "created",
@@ -328,7 +333,8 @@ async fn check_pipeline(
         return Ok(true);
     }
     let Some(pipeline) = api.head_pipeline(&mr.project_path, mr.iid).await? else {
-        return Ok(true);
+        let grace = chrono::Duration::minutes(PIPELINE_START_GRACE_MINUTES);
+        return Ok(poll.now - mr.updated_at >= grace);
     };
     // The MR moved after it was listed. The next poll sees it again with the new head.
     if pipeline.sha != mr.head_sha {
