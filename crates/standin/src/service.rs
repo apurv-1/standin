@@ -14,6 +14,10 @@ use crate::config::Paths;
 /// The LaunchAgent label.
 pub const LABEL: &str = "dev.standin.daemon";
 
+/// How long `install` waits for a running agent to exit after `bootout`. launchd sends SIGKILL
+/// 20 seconds after SIGTERM by default, so the old daemon is gone well before this.
+const BOOTOUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Variables copied from the install environment into the agent.
 const CARRIED_ENV: &[&str] = &[
     crate::config::HOME_ENV,
@@ -146,7 +150,22 @@ pub fn install(paths: &Paths) -> anyhow::Result<Vec<String>> {
 
     let domain = format!("gui/{}", user_id(&home)?);
     // A loaded agent must be booted out before it can be bootstrapped again with a new plist.
-    let _ = launchctl(&["bootout", &format!("{domain}/{LABEL}")]);
+    // bootout returns before a slow daemon has exited, and bootstrap fails while launchd still
+    // holds the label, so wait until `launchctl print` no longer finds it.
+    let target = format!("{domain}/{LABEL}");
+    let booted_out = launchctl(&["bootout", &target]).is_ok_and(|out| out.status.success());
+    if booted_out {
+        let gone = wait_until(BOOTOUT_WAIT, std::time::Duration::from_millis(200), || {
+            launchctl(&["print", &target]).is_ok_and(|out| !out.status.success())
+        });
+        if !gone {
+            anyhow::bail!(
+                "the running {LABEL} agent did not stop within {} seconds; run `standin install` \
+                 again",
+                BOOTOUT_WAIT.as_secs()
+            );
+        }
+    }
     let out = launchctl(&["bootstrap", &domain, &plist_file.to_string_lossy()])?;
     if !out.status.success() {
         anyhow::bail!(
@@ -188,6 +207,24 @@ pub fn uninstall() -> anyhow::Result<Vec<String>> {
     Ok(done)
 }
 
+/// Calls `done` every `interval` until it returns true or `timeout` passes. Returns whether it did.
+fn wait_until(
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+    mut done: impl FnMut() -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if done() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
 fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -225,6 +262,22 @@ mod tests {
             plist_path(Path::new("/Users/me")),
             PathBuf::from("/Users/me/Library/LaunchAgents/dev.standin.daemon.plist")
         );
+    }
+
+    #[test]
+    fn install_waits_for_the_old_agent_to_go() {
+        use std::time::Duration;
+        let mut polls = 0;
+        assert!(wait_until(Duration::from_secs(5), Duration::ZERO, || {
+            polls += 1;
+            polls == 3
+        }));
+        assert_eq!(polls, 3);
+        assert!(!wait_until(
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            || false
+        ));
     }
 
     #[test]
