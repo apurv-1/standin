@@ -1,0 +1,56 @@
+[package]
+name = "standin"
+version = "0.2.0"
+description = "Connects the Slack and GitLab messages addressed to you with Claude Code running on your own machine."
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "standin"
+path = "src/main.rs"
+
+[dependencies]
+# Runtime: one thread, as the design asks. Everything waits on sockets, timers and child processes.
+tokio = { version = "1.54", default-features = false, features = ["rt", "time", "process", "net", "signal", "macros", "io-util", "sync", "fs"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+
+# Slack Web API and GitLab REST. rustls only, so no OpenSSL is linked.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query", "http2"] }
+# Slack Socket Mode websocket.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+url = { version = "2", features = ["serde"] }
+
+# State.
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+# Data, config and the proposal schema handed to Claude.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = { version = "1.2", features = ["chrono04", "uuid1", "url2"] }
+toml = "1.2"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+
+# CLI and logs.
+clap = { version = "4.6", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
+
+# Errors: anyhow at the edges, thiserror inside modules.
+anyhow = "1"
+thiserror = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Keychain access for secrets.
+security-framework = "3.7"
+# CFString for the IOKit power assertion name.
+core-foundation = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.54", default-features = false, features = ["rt", "time", "macros", "test-util"] }
