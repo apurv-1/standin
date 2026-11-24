@@ -53,7 +53,7 @@ const CAP_NOTICE_CURSOR: &str = "cap_notice_at";
 pub const LOCK_FILE: &str = "daemon.lock";
 
 /// How often the scheduler looks for due work when nothing woke it.
-const SCHEDULE_TICK: Duration = Duration::from_secs(2);
+const SCHEDULE_TICK: Duration = Duration::from_secs(5);
 /// How often cards expire, the `PAUSE` file is read and power is checked.
 const MAINTENANCE_TICK: Duration = Duration::from_secs(60);
 /// A run that failed for a reason that may pass is tried this many times in total.
