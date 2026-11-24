@@ -1329,6 +1329,7 @@ pub(crate) mod tests {
             style: StyleConfig::default(),
             git: GitConfig::default(),
             work_dir: None,
+            claude_bin: None,
         }
     }
 

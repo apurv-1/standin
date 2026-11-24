@@ -3,7 +3,8 @@
 #
 # launchd starts agents with a bare environment and cannot expand "~", so this script:
 #   1. resolves STANDIN_HOME, defaulting to ~/Library/Application Support/Standin,
-#   2. adds the folders where the claude CLI is usually installed to PATH,
+#   2. adds the folders where the claude CLI is usually installed to PATH
+#      (for a claude elsewhere, the owner sets claude_bin in config.toml, which the daemon reads),
 #   3. appends the daemon's output to STANDIN_HOME/state/logs/daemon.log,
 #   4. replaces itself with Contents/Helpers/standin daemon.
 # The menu bar app uses the same folders, so "Open Log" finds this file.

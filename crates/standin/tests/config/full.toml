@@ -1,5 +1,6 @@
 # Every key set to a value other than its default. Used by config.rs tests.
 work_dir = "~/code"
+claude_bin = "~/.volta/bin/claude"
 
 [owner]
 slack_user_id = "U012ABC"

@@ -170,12 +170,14 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         config.git.signing_key.clone(),
     ));
     let parts = Parts {
-        config: Rc::new(config),
         paths: Rc::new(paths),
         store: Rc::new(store),
         slack: slack.clone(),
         gitlab,
-        harness: Rc::new(crate::harness::claude::ClaudeHarness::from_env()),
+        harness: Rc::new(crate::harness::claude::ClaudeHarness::from_env(
+            config.claude_bin.as_deref(),
+        )),
+        config: Rc::new(config),
         repos,
         clock: Rc::new(crate::traits::SystemClock),
         exe: std::env::current_exe().context("could not find the standin binary")?,

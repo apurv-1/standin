@@ -115,7 +115,8 @@ pub async fn run(paths: &Paths) -> Vec<Check> {
         checks.extend(gitlab_checks(config, secrets).await);
     }
 
-    checks.extend(claude_checks(&paths.home).await);
+    let claude_bin = claude_bin(config.as_ref().and_then(|c| c.claude_bin.as_deref()));
+    checks.extend(claude_checks(&claude_bin, &paths.home).await);
     checks.push(usage_warning());
     if let Some(config) = &config {
         checks.push(power_check(config.power.keep_awake));
@@ -266,6 +267,11 @@ async fn gitlab_checks(config: &Config, secrets: &Secrets) -> Vec<Check> {
     }
 }
 
+/// What to do when the daemon cannot find `claude`. The app's daemon gets a fixed PATH and no
+/// shell environment, so the config key is the setting an app user can change.
+pub const CLAUDE_BIN_ADVICE: &str = "install Claude Code, or set claude_bin in config.toml to the \
+     path that `command -v claude` prints in Terminal";
+
 /// Runs a short command with a timeout and returns its exit success and stdout.
 async fn short_command(bin: &Path, args: &[&str], cwd: &Path) -> Result<(bool, String), String> {
     let mut command = tokio::process::Command::new(bin);
@@ -287,16 +293,18 @@ async fn short_command(bin: &Path, args: &[&str], cwd: &Path) -> Result<(bool, S
     }
 }
 
-/// The `claude` binary the daemon would start.
-pub fn claude_bin() -> std::path::PathBuf {
-    crate::harness::claude::ClaudeHarness::from_env().bin
+/// The `claude` binary the daemon would start, given `claude_bin` from config.toml.
+pub fn claude_bin(config_bin: Option<&Path>) -> std::path::PathBuf {
+    crate::harness::claude::resolve_bin(
+        std::env::var_os(crate::harness::claude::BIN_ENV),
+        config_bin,
+    )
 }
 
-async fn claude_checks(cwd: &Path) -> Vec<Check> {
-    let bin = claude_bin();
+async fn claude_checks(bin: &Path, cwd: &Path) -> Vec<Check> {
     let cwd = if cwd.is_dir() { cwd } else { Path::new("/") };
     let mut checks = Vec::new();
-    match short_command(&bin, &["--version"], cwd).await {
+    match short_command(bin, &["--version"], cwd).await {
         Ok((true, version)) => checks.push(Check::ok("claude cli", version)),
         Ok((false, _)) => {
             checks.push(Check::fail("claude cli", "`claude --version` failed"));
@@ -306,15 +314,16 @@ async fn claude_checks(cwd: &Path) -> Vec<Check> {
             checks.push(Check::fail(
                 "claude cli",
                 format!(
-                    "could not run {}: {err}; install Claude Code or set STANDIN_CLAUDE_BIN",
-                    bin.display()
+                    "could not run {}: {err}; {}",
+                    bin.display(),
+                    CLAUDE_BIN_ADVICE
                 ),
             ));
             return checks;
         }
     }
     // `claude auth status` reads the local login and makes no model call.
-    match short_command(&bin, &["auth", "status", "--json"], cwd).await {
+    match short_command(bin, &["auth", "status", "--json"], cwd).await {
         Ok((ok, out)) => checks.push(login_check(ok, &out)),
         Err(err) => checks.push(Check::warn(
             "claude login",
@@ -397,7 +406,8 @@ fn state_checks(paths: &Paths) -> Vec<Check> {
     } else {
         checks.push(Check::warn(
             "daemon",
-            "not running; start it with `standin daemon` or `standin install`",
+            "not running; turn on Start at Login in the Standin menu, or without the app run \
+             `standin daemon` or `standin install`",
         ));
     }
     checks

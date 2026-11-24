@@ -9,8 +9,11 @@
 # line you do not want to change. An unknown key is an error, so a typo never falls back to a
 # default silently.
 #
-# Tokens never go in this file. standin reads them from the macOS Keychain (service "standin",
-# set them with `standin install`) or from the .env file next to this one:
+# Tokens never go in this file. standin reads them from the macOS Keychain, service "standin",
+# where you store each one in Terminal with
+#   security add-generic-password -s standin -a slack-bot-token -w
+# and the same for slack-app-token, slack-user-token and gitlab-token. The fallback is the .env
+# file next to this one, readable only by you:
 #   SLACK_BOT_TOKEN=xoxb-...
 #   SLACK_APP_TOKEN=xapp-...
 #   SLACK_USER_TOKEN=xoxp-...
@@ -19,6 +22,12 @@
 # The folder that holds your own checkouts, so your requests can find a repository by name.
 # TOML needs this line above the first [table] header.
 # work_dir = "~/code"
+
+# The claude CLI the daemon starts. Leave it out to use `claude` on PATH. The daemon that the app
+# starts at login also looks in ~/.local/bin, ~/.claude/local, /opt/homebrew/bin and
+# /usr/local/bin. Set this when claude lives elsewhere, for example under nvm, volta or asdf: run
+# `command -v claude` in Terminal and paste the path it prints. STANDIN_CLAUDE_BIN wins when set.
+# claude_bin = "~/.volta/bin/claude"
 
 # Who standin works for. Only messages from this person, in the DM with the bot, are instructions.
 [owner]

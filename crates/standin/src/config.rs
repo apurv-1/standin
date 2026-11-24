@@ -44,13 +44,17 @@ pub const ENV_FILE: &str = ".env";
 /// Environment variable that overrides the home directory.
 pub const HOME_ENV: &str = "STANDIN_HOME";
 
-/// The example shipped at the repository root and written by `standin install`.
+/// The example shipped at the repository root, written by `standin install` and by the app's Open
+/// Config Folder.
 const EXAMPLE_TOML: &str = include_str!("../../../config.example.toml");
 
 /// A configuration problem. `Invalid` lists every problem found, one per line.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("{path} does not exist; run `standin install` or copy config.example.toml there")]
+    #[error(
+        "{path} does not exist; choose Open Config Folder in the Standin menu to create it, or copy \
+         config.example.toml there"
+    )]
     Missing { path: PathBuf },
     #[error("could not read {path}: {source}")]
     Read {
@@ -242,6 +246,11 @@ pub struct Config {
     /// look there to find a repository by name. `None` means standin only uses its managed clones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<PathBuf>,
+    /// The `claude` CLI the daemon starts, for an install outside the folders the app adds to
+    /// PATH, such as one under nvm, volta or asdf. `None` means `claude` on PATH.
+    /// `STANDIN_CLAUDE_BIN` wins over it when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_bin: Option<PathBuf>,
 }
 
 /// Who standin works for. Verified against every owner DM.
@@ -604,8 +613,19 @@ fn join(prefix: &str, key: &str) -> String {
 }
 
 const TOP_LEVEL_KEYS: &[&str] = &[
-    "owner", "slack", "gitlab", "trust", "poll", "models", "limits", "policy", "power", "style",
-    "git", "work_dir",
+    "owner",
+    "slack",
+    "gitlab",
+    "trust",
+    "poll",
+    "models",
+    "limits",
+    "policy",
+    "power",
+    "style",
+    "git",
+    "work_dir",
+    "claude_bin",
 ];
 const OWNER_KEYS: &[&str] = &["slack_user_id", "slack_team_id", "gitlab_username"];
 const SLACK_KEYS: &[&str] = &["group_ids"];
@@ -907,6 +927,7 @@ impl Reader<'_> {
         let signing_key = self.path(git, "git", "signing_key");
 
         let work_dir = self.path(Some(root), "", "work_dir");
+        let claude_bin = self.path(Some(root), "", "claude_bin");
 
         Config {
             owner: OwnerConfig {
@@ -925,6 +946,7 @@ impl Reader<'_> {
             style: StyleConfig { owner_replies },
             git: GitConfig { signing_key },
             work_dir,
+            claude_bin,
         }
     }
 
@@ -1163,6 +1185,7 @@ fn check(config: &Config) -> Vec<Problem> {
     for (key, path) in [
         ("git.signing_key", config.git.signing_key.as_ref()),
         ("work_dir", config.work_dir.as_ref()),
+        ("claude_bin", config.claude_bin.as_ref()),
     ] {
         if let Some(path) = path
             && !path.is_absolute()
@@ -1356,6 +1379,7 @@ mod tests {
         assert_eq!(config.style.owner_replies, ReplyStyle::Caveman);
         assert_eq!(config.git.signing_key, None);
         assert_eq!(config.work_dir, None);
+        assert_eq!(config.claude_bin, None);
         assert!(config.trust.people.is_empty());
         assert!(config.slack.group_ids.is_empty());
     }
@@ -1407,6 +1431,10 @@ mod tests {
         assert_eq!(
             config.work_dir.as_deref(),
             Some(Path::new("/Users/me/code"))
+        );
+        assert_eq!(
+            config.claude_bin.as_deref(),
+            Some(Path::new("/Users/me/.volta/bin/claude"))
         );
     }
 

@@ -97,6 +97,16 @@ pub const ENV_ALLOWLIST: &[&str] = &[
 ];
 
 /// Runs `claude -p` children.
+/// The `claude` binary to start: `STANDIN_CLAUDE_BIN` when set, else `claude_bin` from
+/// config.toml, else `claude` on `PATH`.
+pub fn resolve_bin(env_bin: Option<OsString>, config_bin: Option<&Path>) -> PathBuf {
+    env_bin
+        .filter(|bin| !bin.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| config_bin.map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("claude"))
+}
+
 #[derive(Debug, Clone)]
 pub struct ClaudeHarness {
     /// The `claude` binary.
@@ -146,13 +156,9 @@ impl ClaudeHarness {
         }
     }
 
-    /// Finds the binary (`STANDIN_CLAUDE_BIN` or `claude` on `PATH`) and scrubs the current
-    /// environment.
-    pub fn from_env() -> ClaudeHarness {
-        let bin = std::env::var_os(BIN_ENV)
-            .filter(|bin| !bin.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("claude"));
+    /// Finds the binary with `resolve_bin` and scrubs the current environment.
+    pub fn from_env(config_bin: Option<&Path>) -> ClaudeHarness {
+        let bin = resolve_bin(std::env::var_os(BIN_ENV), config_bin);
         ClaudeHarness::new(bin, scrub_env(std::env::vars_os()))
     }
 
@@ -1103,6 +1109,18 @@ impl ClaudeHarness {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_binary_comes_from_the_env_then_the_config_then_path() {
+        let config = Path::new("/Users/me/.volta/bin/claude");
+        assert_eq!(
+            resolve_bin(Some(OsString::from("/opt/claude")), Some(config)),
+            Path::new("/opt/claude")
+        );
+        assert_eq!(resolve_bin(Some(OsString::new()), Some(config)), config);
+        assert_eq!(resolve_bin(None, Some(config)), config);
+        assert_eq!(resolve_bin(None, None), Path::new("claude"));
+    }
     use super::*;
     use crate::model::{ConversationKey, Effort, Lane, ModelSpec};
 
