@@ -984,9 +984,6 @@ const ALWAYS_REFUSED: [ActionKind; 4] = [
     ActionKind::ChangeSettings,
 ];
 
-/// Action kinds config may set to `auto`. `dm_owner` is already `auto` by default.
-const MAY_BE_AUTO: [ActionKind; 2] = [ActionKind::DmOwner, ActionKind::PushStandinBranch];
-
 fn action_name(kind: ActionKind) -> String {
     serde_json::to_value(kind)
         .ok()
@@ -1150,21 +1147,19 @@ fn check(config: &Config) -> Vec<Problem> {
     }
 
     for (&kind, &decision) in &config.policy.overrides {
-        let path = format!("policy.{}", action_name(kind));
-        if ALWAYS_REFUSED.contains(&kind) && decision != PolicyDecision::Refuse {
-            add(
-                &path,
-                "is always \"refuse\"; standin never does this for you".into(),
-            );
-        } else if decision == PolicyDecision::Auto && !MAY_BE_AUTO.contains(&kind) {
-            let message = match kind {
-                ActionKind::SlackReply | ActionKind::SlackPost => {
-                    "cannot be \"auto\"; posts as you always wait for your tap"
-                }
-                _ => "cannot be \"auto\"; only push_standin_branch may be loosened",
-            };
-            add(&path, message.into());
+        // The policy module owns the rule; this only picks a message that names the problem.
+        if crate::policy::Policy::override_allowed(kind, decision) {
+            continue;
         }
+        let path = format!("policy.{}", action_name(kind));
+        let message = if ALWAYS_REFUSED.contains(&kind) {
+            "is always \"refuse\"; standin never does this for you"
+        } else if matches!(kind, ActionKind::SlackReply | ActionKind::SlackPost) {
+            "cannot be \"auto\"; posts as you always wait for your tap"
+        } else {
+            "cannot be \"auto\"; only push_standin_branch may be loosened"
+        };
+        add(&path, message.into());
     }
 
     for (key, path) in [
