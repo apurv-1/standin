@@ -237,3 +237,7 @@ src/, test/            v1 TypeScript daemon, removed once v2 reaches parity
 v1 is the Node daemon in `src/`, configured with `config.json` and started with `./bin/standin run`.
 It polls Slack and GitLab, and it keeps running until v2 reaches parity.
 Its sources are the reference for v2's behavior, and they will be removed once v2 replaces them.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
