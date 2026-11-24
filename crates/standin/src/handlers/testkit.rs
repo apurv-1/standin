@@ -561,6 +561,14 @@ impl Store for FakeStore {
     ) -> Result<(), StoreError> {
         not_faked("retry_work")
     }
+    fn requeue_work(
+        &self,
+        _conversation: &ConversationKey,
+        _event_ids: &[RowId],
+        _retry_at: Timestamp,
+    ) -> Result<(), StoreError> {
+        not_faked("requeue_work")
+    }
     fn recover_interrupted(&self, _now: Timestamp) -> Result<u64, StoreError> {
         not_faked("recover_interrupted")
     }

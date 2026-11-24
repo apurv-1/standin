@@ -561,6 +561,14 @@ mod tests {
             ) -> Result<(), StoreError> {
                 unimplemented!("{UNUSED}")
             }
+            fn requeue_work(
+                &self,
+                _: &ConversationKey,
+                _: &[RowId],
+                _: Timestamp,
+            ) -> Result<(), StoreError> {
+                unimplemented!("{UNUSED}")
+            }
             fn supersede_pending(
                 &self,
                 _: &ConversationKey,

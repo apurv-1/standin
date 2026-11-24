@@ -228,6 +228,15 @@ pub trait Store {
         retry_at: Timestamp,
     ) -> Result<(), StoreError>;
 
+    /// Puts claimed events back to `New` without counting an attempt, because they never ran:
+    /// their conversation was busy with a follow-up. The conversation is due again at `retry_at`.
+    fn requeue_work(
+        &self,
+        conversation: &ConversationKey,
+        event_ids: &[RowId],
+        retry_at: Timestamp,
+    ) -> Result<(), StoreError>;
+
     /// At startup: every `Processing` event and `Running` conversation left by a crash goes back
     /// to `New` and `Waiting`. Returns how many conversations were recovered.
     ///

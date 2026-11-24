@@ -99,9 +99,11 @@ An owner lane session is also not resumed when the new messages name an MR or pr
 Such a run starts a new session in a fresh worktree, so a push is never built in the wrong checkout or on a stale base.
 
 At most `limits.parallel_runs` (default 2) Claude runs happen at once.
+A card follow-up counts as a run and waits for a free slot, and the scheduler leaves the next free slot to it.
 Owner lane work always goes first.
-Every run marks its working directory as used, and hourly cleanup removes only directories unused for 48 hours, so a live session never loses its directory.
+Work that finds its conversation busy with a follow-up is put back for half a minute, and that does not count as one of its tries.
 Everything else waits in SQLite, not in memory.
+Every run marks its working directory as used, and hourly cleanup removes only directories unused for 48 hours, so a live session never loses its directory.
 
 ## Context pack
 
@@ -207,6 +209,7 @@ A card shows the exact final text, the destination, who asked and their tier, an
 Buttons: Approve, Edit, Reject, and Answer when the run had open questions.
 Only a tap approves.
 A typed reply starts a short follow-up in the same session and produces a new version of the card.
+The follow-up reads only the messages that card was about, and only those already handled.
 Cards expire after 24 hours.
 
 The owner's DM also takes commands: `pause`, `resume`, `status`, `budget`, `log`.

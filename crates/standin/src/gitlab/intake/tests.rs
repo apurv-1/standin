@@ -292,6 +292,15 @@ impl Store for FakeStore {
         unreachable!()
     }
 
+    fn requeue_work(
+        &self,
+        _conversation: &ConversationKey,
+        _event_ids: &[RowId],
+        _retry_at: Timestamp,
+    ) -> Result<(), StoreError> {
+        unreachable!()
+    }
+
     fn supersede_pending(
         &self,
         _key: &ConversationKey,

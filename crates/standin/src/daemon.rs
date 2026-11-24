@@ -117,6 +117,10 @@ pub struct Daemon {
     wake: Notify,
     /// Runs and follow-ups in progress.
     running: Cell<u32>,
+    /// Follow-ups waiting for a free run slot. The scheduler leaves the next free slots to them.
+    follow_ups_waiting: Cell<u32>,
+    /// Wakes follow-ups waiting for a slot when a run or follow-up ends.
+    slot_freed: Notify,
     /// Conversations with a run or follow-up in progress, so two never share a session.
     busy: RefCell<HashSet<ConversationKey>>,
     /// Background work, awaited on shutdown.
@@ -419,6 +423,8 @@ impl Daemon {
             intake,
             wake: Notify::new(),
             running: Cell::new(0),
+            follow_ups_waiting: Cell::new(0),
+            slot_freed: Notify::new(),
             busy: RefCell::new(HashSet::new()),
             tasks: RefCell::new(Vec::new()),
             sweeping: Cell::new(false),
@@ -1250,7 +1256,9 @@ impl Daemon {
         if self.stopping() || self.runs_paused() {
             return;
         }
-        while self.running.get() < self.config.limits.parallel_runs.max(1) {
+        while self.running.get() + self.follow_ups_waiting.get()
+            < self.config.limits.parallel_runs.max(1)
+        {
             let now = self.now();
             let item = match self.store.claim_next(now) {
                 Ok(Some(item)) => item,
@@ -1262,11 +1270,12 @@ impl Daemon {
             };
             let key = item.conversation.key.clone();
             if !self.busy.borrow_mut().insert(key.clone()) {
-                // A follow-up on this conversation is running. Try again a little later.
+                // A follow-up on this conversation is running. Try again a little later. The events
+                // never ran, so this does not use up their retry.
                 let ids: Vec<RowId> = item.events.iter().map(|e| e.id).collect();
                 let _ = self
                     .store
-                    .retry_work(&key, &ids, after(now, SCHEDULE_TICK * 5));
+                    .requeue_work(&key, &ids, after(now, SCHEDULE_TICK * 5));
                 continue;
             }
             self.running.set(self.running.get() + 1);
@@ -1274,8 +1283,7 @@ impl Daemon {
             self.spawn(async move {
                 daemon.run_item(item).await;
                 daemon.busy.borrow_mut().remove(&key);
-                daemon.running.set(daemon.running.get() - 1);
-                daemon.wake.notify_one();
+                daemon.release_slot();
             });
         }
     }
@@ -1773,16 +1781,34 @@ impl Daemon {
             .await;
             return;
         }
-        self.running.set(self.running.get() + 1);
-        let pending = self.store.pending_for(&key).unwrap_or_default();
-        let wanted: HashSet<RowId> = pending
-            .iter()
-            .flat_map(|p| p.event_ids.iter().copied())
-            .collect();
-        let mut events = self.store.recent_events(&key, 50).unwrap_or_default();
-        if !wanted.is_empty() {
-            events.retain(|e| wanted.contains(&e.id));
+        // A follow-up is a run like any other, so it waits for one of the `parallel_runs` slots.
+        // `busy` keeps the scheduler off this conversation meanwhile.
+        if !self.wait_for_slot().await {
+            self.busy.borrow_mut().remove(&key);
+            return;
         }
+        self.running.set(self.running.get() + 1);
+        let Ok(Some(conversation)) = self.store.conversation(&key) else {
+            self.busy.borrow_mut().remove(&key);
+            self.release_slot();
+            return;
+        };
+        let pending = self.store.pending_for(&key).unwrap_or_default();
+        // The work the card is about: its pending proposals, or else the newest decided one.
+        let wanted: HashSet<RowId> = if pending.is_empty() {
+            self.latest_decided(&key)
+                .map(|p| p.event_ids.into_iter().collect())
+                .unwrap_or_default()
+        } else {
+            pending
+                .iter()
+                .flat_map(|p| p.event_ids.iter().copied())
+                .collect()
+        };
+        let events = follow_up_events(
+            self.store.recent_events(&key, 50).unwrap_or_default(),
+            &wanted,
+        );
         if let Some(first) = pending.first() {
             let revising = self.card_view(first, CardState::Revising);
             let _ = self
@@ -1813,9 +1839,48 @@ impl Daemon {
             None => {}
         }
         self.busy.borrow_mut().remove(&key);
+        self.release_slot();
+    }
+
+    /// Waits until a run slot is free. Returns false when the daemon stops first.
+    async fn wait_for_slot(&self) -> bool {
+        let limit = self.config.limits.parallel_runs.max(1);
+        self.follow_ups_waiting
+            .set(self.follow_ups_waiting.get() + 1);
+        let mut shutdown = self.shutdown.clone();
+        let mut free = true;
+        // The runtime is single threaded, so nothing runs between the check and the wait.
+        while self.running.get() >= limit {
+            tokio::select! {
+                _ = self.slot_freed.notified() => {}
+                _ = shutdown.wait_for(|stop| *stop) => {
+                    free = false;
+                    break;
+                }
+            }
+        }
+        self.follow_ups_waiting
+            .set(self.follow_ups_waiting.get() - 1);
+        free
+    }
+
+    /// Ends a run or follow-up: frees its slot for a waiting follow-up, then for the scheduler.
+    fn release_slot(&self) {
         self.running.set(self.running.get() - 1);
+        self.slot_freed.notify_waiters();
         self.wake.notify_one();
     }
+}
+
+/// The events a follow-up hands to its run: those of the card's proposals (`wanted`, or all when
+/// empty), and only events already handled. Events still queued or skipped belong to the
+/// scheduler, and linking them to the follow-up's proposals would claim them twice.
+fn follow_up_events(mut events: Vec<Event>, wanted: &HashSet<RowId>) -> Vec<Event> {
+    events.retain(|e| {
+        matches!(e.status, EventStatus::Done | EventStatus::Failed)
+            && (wanted.is_empty() || wanted.contains(&e.id))
+    });
+    events
 }
 
 /// The card state that shows how a decided proposal ended.
@@ -1883,6 +1948,174 @@ mod tests {
         // A day later the run no longer counts.
         let later = now + chrono::Duration::hours(25);
         assert_eq!(pause_reasons(&store, &paths, &config, later).len(), 2);
+    }
+
+    use crate::handlers::testkit::{FakeHarness, FakeRepos, FakeSlack, t0};
+    use crate::traits::ManualClock;
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        daemon: Rc<Daemon>,
+        store: Rc<crate::store::SqliteStore>,
+        harness: Rc<FakeHarness>,
+        _stop: watch::Sender<bool>,
+    }
+
+    /// A daemon over an in-memory store, a fake Slack and a fake harness, not serving.
+    fn rig(parallel_runs: u32, outputs: Vec<serde_json::Value>) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        paths.ensure_dirs().unwrap();
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "owner": { "slack_user_id": "UOWNER", "slack_team_id": "T1" }
+        }))
+        .unwrap();
+        config.limits.parallel_runs = parallel_runs;
+        let store = Rc::new(crate::store::SqliteStore::open_in_memory().unwrap());
+        let harness = Rc::new(FakeHarness::answering(
+            outputs.into_iter().map(Ok).collect(),
+        ));
+        let (stop, shutdown) = watch::channel(false);
+        let parts = Parts {
+            config: Rc::new(config),
+            paths: Rc::new(paths),
+            store: store.clone(),
+            slack: Rc::new(FakeSlack::default()),
+            gitlab: None,
+            harness: harness.clone(),
+            repos: Rc::new(FakeRepos::default()),
+            clock: Rc::new(ManualClock::new(t0())),
+            exe: PathBuf::from("/bin/standin"),
+            identity: Identity {
+                owner_user_id: "UOWNER".into(),
+                owner_team_id: "T1".into(),
+                owner_dm_channel: "DBOT".into(),
+                bot_user_id: "UBOT".into(),
+                gitlab_username: None,
+            },
+        };
+        let daemon = Rc::new(Daemon::assemble(
+            parts,
+            Policy::default(),
+            ConnectorAllowlist::default(),
+            shutdown,
+        ));
+        Rig {
+            _dir: dir,
+            daemon,
+            store,
+            harness,
+            _stop: stop,
+        }
+    }
+
+    fn dm_key() -> ConversationKey {
+        ConversationKey::OwnerDm {
+            channel: "DBOT".into(),
+            opened_ts: "1700000500.000100".into(),
+        }
+    }
+
+    fn owner_event(ts: &str) -> NewEvent {
+        let dm = OwnerDm {
+            channel: "DBOT".into(),
+            ts: ts.into(),
+            text: "check the build".into(),
+            command: None,
+        };
+        NewEvent {
+            key: EventKey::slack("DBOT", ts),
+            conversation: dm_key(),
+            trust: Trust::Owner,
+            sender: crate::handlers::testkit::actor("UOWNER"),
+            payload: EventPayload::OwnerDm(dm),
+            occurred_at: t0(),
+            received_at: t0(),
+        }
+    }
+
+    fn answer() -> serde_json::Value {
+        serde_json::json!({
+            "summary": "answered",
+            "proposals": [{
+                "action": "dm_owner", "target": {"type": "owner_dm"}, "text": "done",
+                "change": null, "confidence": 0.9, "questions": [], "evidence": [],
+                "ask_owner": false
+            }]
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_follow_up_waits_for_a_free_run_slot() {
+        let rig = rig(1, vec![answer()]);
+        rig.store
+            .insert_event(owner_event("1700000500.000100"), EventStatus::Done, t0())
+            .unwrap();
+        // A scheduled run holds the only slot.
+        rig.daemon.running.set(1);
+        let follow_up = rig.daemon.follow_up(dm_key(), "and the deploy?".into());
+        tokio::pin!(follow_up);
+        for _ in 0..5 {
+            tokio::select! {
+                biased;
+                _ = &mut follow_up => panic!("the follow-up ran past parallel_runs"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(rig.harness.requests.borrow().is_empty());
+        assert_eq!(rig.daemon.follow_ups_waiting.get(), 1);
+        rig.daemon.release_slot();
+        follow_up.await;
+        assert_eq!(rig.harness.requests.borrow().len(), 1);
+        assert_eq!(rig.daemon.running.get(), 0);
+        assert_eq!(rig.daemon.follow_ups_waiting.get(), 0);
+    }
+
+    #[test]
+    fn a_collision_with_a_follow_up_keeps_the_retry() {
+        let rig = rig(2, vec![]);
+        rig.store
+            .insert_event(owner_event("1700000500.000100"), EventStatus::New, t0())
+            .unwrap();
+        // A follow-up holds the conversation, so the scheduler puts the work back.
+        rig.daemon.busy.borrow_mut().insert(dm_key());
+        rig.daemon.schedule();
+        assert_eq!(rig.daemon.running.get(), 0);
+        let later = rig.daemon.now() + chrono::Duration::minutes(10);
+        let item = rig.store.claim_next(later).unwrap().unwrap();
+        assert_eq!(item.events[0].attempts, 0, "a bounce is not a failed try");
+    }
+
+    #[test]
+    fn follow_ups_take_only_handled_events_of_their_card() {
+        let rig = rig(1, vec![]);
+        let done = rig
+            .store
+            .insert_event(owner_event("1.000001"), EventStatus::Done, t0())
+            .unwrap()
+            .unwrap();
+        let other = rig
+            .store
+            .insert_event(owner_event("1.000002"), EventStatus::Failed, t0())
+            .unwrap()
+            .unwrap();
+        let queued = rig
+            .store
+            .insert_event(owner_event("1.000003"), EventStatus::New, t0())
+            .unwrap()
+            .unwrap();
+        let skipped = rig
+            .store
+            .insert_event(owner_event("1.000004"), EventStatus::Skipped, t0())
+            .unwrap()
+            .unwrap();
+        let events = rig.store.recent_events(&dm_key(), 50).unwrap();
+        let ids = |events: Vec<Event>| events.iter().map(|e| e.id).collect::<Vec<_>>();
+        let all = ids(follow_up_events(events.clone(), &HashSet::new()));
+        assert!(all.contains(&done.id) && all.contains(&other.id));
+        assert!(!all.contains(&queued.id) && !all.contains(&skipped.id));
+        let wanted = HashSet::from([done.id, queued.id]);
+        assert_eq!(ids(follow_up_events(events, &wanted)), vec![done.id]);
     }
 
     #[test]

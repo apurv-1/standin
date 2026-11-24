@@ -263,6 +263,31 @@ impl SqliteStore {
             TransactionBehavior::Immediate,
         )?)
     }
+
+    /// Puts claimed events back to `New`, adds `attempts` to their count, and makes the
+    /// conversation due again at `retry_at`.
+    fn put_back(
+        &self,
+        conversation: &ConversationKey,
+        event_ids: &[RowId],
+        retry_at: Timestamp,
+        attempts: u32,
+    ) -> Result<(), StoreError> {
+        let tx = self.immediate()?;
+        let key = conversation.to_string();
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE events SET status = 'new', attempts = attempts + ?3
+                 WHERE id = ?1 AND conversation = ?2 AND status = 'processing'",
+            )?;
+            for id in event_ids {
+                stmt.execute(params![id, key, attempts])?;
+            }
+        }
+        settle_conversation(&tx, &key, Some(retry_at))?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 /// Marks the `Pending` proposals of the conversation that other runs made as `Superseded`.
@@ -719,20 +744,16 @@ impl Store for SqliteStore {
         event_ids: &[RowId],
         retry_at: Timestamp,
     ) -> Result<(), StoreError> {
-        let tx = self.immediate()?;
-        let key = conversation.to_string();
-        {
-            let mut stmt = tx.prepare_cached(
-                "UPDATE events SET status = 'new', attempts = attempts + 1
-                 WHERE id = ?1 AND conversation = ?2 AND status = 'processing'",
-            )?;
-            for id in event_ids {
-                stmt.execute(params![id, key])?;
-            }
-        }
-        settle_conversation(&tx, &key, Some(retry_at))?;
-        tx.commit()?;
-        Ok(())
+        self.put_back(conversation, event_ids, retry_at, 1)
+    }
+
+    fn requeue_work(
+        &self,
+        conversation: &ConversationKey,
+        event_ids: &[RowId],
+        retry_at: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.put_back(conversation, event_ids, retry_at, 0)
     }
 
     fn recover_interrupted(&self, now: Timestamp) -> Result<u64, StoreError> {
@@ -1906,6 +1927,17 @@ mod tests {
         store.retry_work(&thread("1.0"), &[a.id], at(500)).unwrap();
         assert_eq!(store.count_events(EventStatus::New).unwrap(), 0);
         assert_eq!(conv(&store, &thread("1.0")).state, ConversationState::Idle);
+    }
+
+    #[test]
+    fn requeue_work_puts_events_back_without_counting_an_attempt() {
+        let store = mem();
+        let a = add(&store, event("a", thread("1.0"), Trust::Other, 0), 0);
+        store.claim_next(at(0)).unwrap().unwrap();
+        store.requeue_work(&thread("1.0"), &[a.id], at(10)).unwrap();
+        assert!(store.claim_next(at(9)).unwrap().is_none());
+        let item = store.claim_next(at(10)).unwrap().unwrap();
+        assert_eq!(item.events[0].attempts, 0);
     }
 
     #[test]
