@@ -31,6 +31,11 @@ use super::context::{ContextPack, fence, owner_fence};
 pub fn run_output_schema() -> serde_json::Value {
     let schema = schemars::schema_for!(RunOutput);
     let mut value = serde_json::to_value(&schema).unwrap_or_default();
+    // The claude CLI validates --json-schema with a validator that knows only the default draft,
+    // and refuses the 2020-12 "$schema" URL that schemars writes, so the marker is dropped.
+    if let Some(object) = value.as_object_mut() {
+        object.remove("$schema");
+    }
     let defs = value
         .as_object_mut()
         .and_then(|o| o.remove("$defs"))
@@ -592,6 +597,8 @@ mod tests {
         let text = schema.to_string();
         assert!(!text.contains("$ref"), "{text}");
         assert!(schema.get("$defs").is_none());
+        // The claude CLI rejects the 2020-12 meta-schema URL that schemars adds.
+        assert!(!text.contains("$schema"), "{text}");
         assert_eq!(schema["additionalProperties"], serde_json::json!(false));
         let draft = &schema["properties"]["proposals"]["items"];
         assert_eq!(draft["additionalProperties"], serde_json::json!(false));
