@@ -300,12 +300,19 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut reader = BufReader::new(input);
+    // The lines are a stream, so a line half read when a reply wins the `select!` stays in the
+    // stream's state. A fresh `read_capped_line` future per loop would drop the bytes it had
+    // already taken from the reader, and the rest of the message would arrive as a broken line.
+    let lines = futures_util::stream::unfold(BufReader::new(input), |mut reader| async move {
+        let line = read_capped_line(&mut reader, MAX_MESSAGE_BYTES).await;
+        Some((line, reader))
+    });
+    let mut lines = std::pin::pin!(lines);
     let mut pending = FuturesUnordered::new();
     let mut open = true;
     while open || !pending.is_empty() {
         tokio::select! {
-            line = read_capped_line(&mut reader, MAX_MESSAGE_BYTES), if open => match line {
+            Some(line) = lines.next(), if open => match line {
                 Ok(CappedLine::Line(line)) => {
                     pending.push(async move { handle_message(&line, token, forward).await });
                 }
@@ -536,6 +543,59 @@ mod tests {
         let call = replies.iter().find(|r| r["id"] == 1).unwrap();
         assert_eq!(call["result"]["isError"], true);
         assert!(replies.iter().any(|r| r["id"] == 2));
+    }
+
+    /// Answers after a short wait, like a real read over the socket.
+    struct SlowForward;
+
+    impl Forward for SlowForward {
+        fn forward<'a>(
+            &'a self,
+            request: &'a BridgeRequest,
+        ) -> crate::traits::LocalFuture<'a, anyhow::Result<BridgeReply>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ok_reply(request)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_during_a_partial_read_keeps_the_message_whole() {
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slack_search","arguments":{"query":"x"}}}"#;
+        let ping = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"ping","params":{{"pad":"{}"}}}}"#,
+            "y".repeat(2000)
+        );
+        let (head, rest) = ping.split_at(1000);
+        let feed = async {
+            writer
+                .write_all(format!("{call}\n{head}").as_bytes())
+                .await
+                .unwrap();
+            // The tool call finishes while the ping is only half here.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            writer
+                .write_all(format!("{rest}\n").as_bytes())
+                .await
+                .unwrap();
+            drop(writer);
+        };
+        let mut output = Vec::new();
+        let (_, served) = tokio::join!(feed, serve_stdio(reader, &mut output, "tok", &SlowForward));
+        served.unwrap();
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ids: Vec<&Value> = replies.iter().map(|r| &r["id"]).collect();
+        assert_eq!(ids, [&json!(1), &json!(2)], "{replies:?}");
+        assert!(
+            replies.iter().all(|r| r.get("error").is_none()),
+            "{replies:?}"
+        );
     }
 
     #[tokio::test]
