@@ -1,0 +1,53 @@
+# Every key set to a value other than its default. Used by config.rs tests.
+work_dir = "~/code"
+
+[owner]
+slack_user_id = "U012ABC"
+slack_team_id = "T012ABC"
+gitlab_username = "jdoe"
+
+[slack]
+group_ids = ["S012ABC", "S034DEF"]
+
+[gitlab]
+host = "gitlab.example.com:8443"
+projects = ["mygroup/", "other/tool"]
+
+[trust]
+people = ["U0TRUSTED", "teammate"]
+
+[poll]
+slack_sweep_minutes = 15
+slack_sweep_lookback_hours = 12
+gitlab_minutes = 5
+
+[models.owner]
+model = "claude-opus-5-5"
+effort = "high"
+
+[models.research]
+model = "claude-sonnet-5"
+effort = "low"
+
+[limits]
+parallel_runs = 3
+owner_run_usd = 4.5
+research_run_usd = 1.0
+session_usd = 8.0
+daily_usd = 40.0
+runs_per_day = 150
+run_timeout_minutes = 20
+
+[policy]
+push_standin_branch = "auto"
+gitlab_note = "refuse"
+mr_approve = "ask"
+
+[power]
+keep_awake = "always"
+
+[style]
+owner_replies = "plain"
+
+[git]
+signing_key = "~/.ssh/id_ed25519.pub"
