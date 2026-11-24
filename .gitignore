@@ -8,3 +8,5 @@ config.json
 target/
 config.toml
 /state/
+/dist/
+/macos/Standin/.build/
