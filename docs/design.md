@@ -95,6 +95,8 @@ A later message in the same conversation resumes that session with `claude -p --
 This is verified to work in headless runs.
 A session is retired after 24 hours without activity or when its cost passes `limits.session_usd`.
 The next message then starts a new session with a fresh context pack.
+An owner lane session is also not resumed when the new messages name an MR or project its checkout is not, or when the checked out MR head has moved.
+Such a run starts a new session in a fresh worktree, so a push is never built in the wrong checkout or on a stale base.
 
 At most `limits.parallel_runs` (default 2) Claude runs happen at once.
 Owner lane work always goes first.

@@ -223,9 +223,20 @@ struct Workspace {
     base_sha: String,
     /// The MR source branch when the worktree is an MR checkout.
     mr_branch: Option<String>,
+    /// What the work named when this worktree was made, to tell whether later work wants it.
+    target: WorkspaceTarget,
 }
 
-const WORKSPACE_VERSION: &str = "1";
+/// What an owner lane run should have checked out.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum WorkspaceTarget {
+    /// An MR, by the project path the work named and its iid.
+    Mr { project: String, iid: u64 },
+    /// The default branch of a project, by the path the work named.
+    Project { path: String },
+}
+
+const WORKSPACE_VERSION: &str = "2";
 
 fn workspace_key(dir: &Path) -> String {
     format!("workspace:{}", dir.display())
@@ -328,27 +339,29 @@ async fn run_work(
             && s.cwd.is_dir()
     });
 
-    // The working directory: the session's when resuming, otherwise a new one.
-    let mut workspace = match &session {
-        Some(s) => load_workspace(deps.store.as_ref(), &s.cwd),
-        None => None,
-    };
+    // The working directory: the session's when resuming, otherwise a new one. An owner lane
+    // session is resumed only while its checkout is what this work names; when the work names
+    // another MR or project, or the MR head moved, the run starts a new session in a new worktree.
+    let mut workspace = session
+        .as_ref()
+        .and_then(|s| load_workspace(deps.store.as_ref(), &s.cwd));
     let mut fresh_worktree = false;
-    let cwd = match &session {
-        Some(s) => s.cwd.clone(),
-        None => match lane {
-            Lane::Owner => match open_workspace(work, deps).await? {
-                Some(ws) => {
-                    fresh_worktree = true;
-                    let dir = ws.dir.clone();
-                    save_workspace(deps.store.as_ref(), &ws);
-                    workspace = Some(ws);
-                    dir
-                }
-                None => run_dir(&deps.paths, run_id)?,
-            },
-            Lane::Research => run_dir(&deps.paths, run_id)?,
-        },
+    if lane == Lane::Owner {
+        let wants_new = match &session {
+            None => true,
+            Some(_) => needs_other_workspace(work, workspace.as_ref(), deps).await?,
+        };
+        if wants_new && let Some(ws) = open_workspace(work, deps).await? {
+            save_workspace(deps.store.as_ref(), &ws);
+            session = None;
+            fresh_worktree = true;
+            workspace = Some(ws);
+        }
+    }
+    let cwd = match (&session, &workspace) {
+        (Some(s), _) => s.cwd.clone(),
+        (None, Some(ws)) => ws.dir.clone(),
+        (None, None) => run_dir(&deps.paths, run_id)?,
     };
 
     let token = (lane == Lane::Research).then(|| deps.reads.open_run(run_id));
@@ -603,6 +616,36 @@ fn run_dir(paths: &Paths, run_id: Uuid) -> Result<PathBuf, HandlerError> {
     Ok(dir)
 }
 
+/// What this owner lane work names for a checkout: an MR first, else a project.
+fn workspace_target(work: &WorkItem, config: &Config) -> Option<WorkspaceTarget> {
+    if let Some((project, iid)) = workspace_mr(work, config) {
+        return Some(WorkspaceTarget::Mr { project, iid });
+    }
+    workspace_project(work, config).map(|path| WorkspaceTarget::Project { path })
+}
+
+/// Whether a resumed owner lane session's checkout cannot serve this work: the work names an MR
+/// or project the checkout is not, or the checked out MR head has moved since, so a push would be
+/// built on a stale base. Work that names nothing keeps whatever the session has.
+async fn needs_other_workspace(
+    work: &WorkItem,
+    current: Option<&Workspace>,
+    deps: &HandlerDeps,
+) -> Result<bool, HandlerError> {
+    let Some(target) = workspace_target(work, &deps.config) else {
+        return Ok(false);
+    };
+    let Some(ws) = current.filter(|ws| ws.target == target) else {
+        return Ok(true);
+    };
+    match (&target, &deps.gitlab) {
+        (WorkspaceTarget::Mr { project, iid }, Some(gitlab)) => {
+            Ok(gitlab.mr(project, *iid).await?.head_sha != ws.base_sha)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// The MR this owner lane work is about: the conversation's MR, or the first MR the owner linked.
 fn workspace_mr(work: &WorkItem, config: &Config) -> Option<(String, u64)> {
     if let ConversationKey::MergeRequest { project, iid } = &work.conversation.key {
@@ -636,7 +679,8 @@ async fn open_workspace(
     let Some(gitlab) = &deps.gitlab else {
         return Ok(None);
     };
-    if let Some((project, iid)) = workspace_mr(work, &deps.config) {
+    let target = workspace_target(work, &deps.config);
+    if let Some(WorkspaceTarget::Mr { project, iid }) = target.clone() {
         if !project_allowed(&project, &deps.config.gitlab.projects) {
             return Ok(None);
         }
@@ -656,9 +700,10 @@ async fn open_workspace(
             base_sha: tree.base_sha,
             // A fork's branch cannot be pushed to, so its checkout is for reading only.
             mr_branch: (!mr.from_fork).then(|| mr.source_branch.clone()),
+            target: WorkspaceTarget::Mr { project, iid },
         }));
     }
-    let Some(path) = workspace_project(work, &deps.config) else {
+    let Some(WorkspaceTarget::Project { path }) = target else {
         return Ok(None);
     };
     let info = match gitlab.project(&path).await {
@@ -676,6 +721,7 @@ async fn open_workspace(
         dir: tree.dir,
         base_sha: tree.base_sha,
         mr_branch: None,
+        target: WorkspaceTarget::Project { path },
     }))
 }
 
@@ -2038,6 +2084,80 @@ pub(crate) mod tests {
         assert!(request.cwd.starts_with(&s.deps.paths.runs_dir));
         assert_eq!(handled.proposals[0].decision, PolicyDecision::Auto);
         assert_eq!(handled.proposals[0].trust, Trust::Owner);
+    }
+
+    fn owner_session(cwd: &Path) -> SessionRef {
+        SessionRef {
+            harness: HarnessKind::Claude,
+            id: "old".into(),
+            lane: Lane::Owner,
+            cwd: cwd.to_path_buf(),
+            started_at: t0(),
+            last_used_at: t0(),
+            cost_usd: 0.5,
+            runs: 1,
+            owner_only: true,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resumed_owner_session_moves_to_the_checkout_the_new_work_names() {
+        // First a status question left a session in an empty run directory. Now the owner names
+        // an MR: the run must start over in a worktree of it, not resume where it cannot push.
+        let s = setup(
+            vec![Ok(output(vec![]))],
+            Some(FakeGitlab::with_mr(mr_ref("g/r", 3, "head1"))),
+        );
+        let empty = s.deps.paths.runs_dir.join("old");
+        std::fs::create_dir_all(&empty).unwrap();
+        let mut work = owner_dm_work(
+            "fix the failing test on https://gitlab.example.com/g/r/-/merge_requests/3",
+        );
+        work.conversation.session = Some(owner_session(&empty));
+        let handled = run_work(&work, None, &s.deps, &FakeLanes::default())
+            .await
+            .unwrap();
+        assert_eq!(s.repos.log()[0], "worktree g/r refs/merge-requests/3/head");
+        let request = &s.harness.requests.borrow()[0];
+        assert_eq!(request.resume, None);
+        assert_eq!(request.cwd, PathBuf::from("/state/worktrees/w1"));
+        let session = handled.session.unwrap();
+        assert_eq!(session.cwd, PathBuf::from("/state/worktrees/w1"));
+        assert_eq!(session.runs, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resumed_owner_session_keeps_its_checkout_until_the_mr_head_moves() {
+        for (head, resumed) in [("base000", true), ("moved1", false)] {
+            let s = setup(
+                vec![Ok(output(vec![]))],
+                Some(FakeGitlab::with_mr(mr_ref("g/r", 3, head))),
+            );
+            let tree = s.deps.paths.runs_dir.join("tree");
+            std::fs::create_dir_all(&tree).unwrap();
+            save_workspace(
+                s.deps.store.as_ref(),
+                &Workspace {
+                    project: project_info("g/r"),
+                    dir: tree.clone(),
+                    base_sha: "base000".into(),
+                    mr_branch: Some("feature".into()),
+                    target: WorkspaceTarget::Mr {
+                        project: "g/r".into(),
+                        iid: 3,
+                    },
+                },
+            );
+            let mut work =
+                owner_dm_work("and now https://gitlab.example.com/g/r/-/merge_requests/3 please");
+            work.conversation.session = Some(owner_session(&tree));
+            run_work(&work, None, &s.deps, &FakeLanes::default())
+                .await
+                .unwrap();
+            let request = &s.harness.requests.borrow()[0];
+            assert_eq!(request.resume.is_some(), resumed, "head {head}");
+            assert_eq!(s.repos.log().is_empty(), resumed, "head {head}");
+        }
     }
 
     fn owner_grant(request: &crate::model::RunRequest) -> (bool, Vec<String>, Vec<String>) {
