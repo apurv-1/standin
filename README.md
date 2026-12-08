@@ -1,49 +1,21 @@
 # standin
 
-standin is a software factory for one engineer, running on your own Mac.
+A software factory for one engineer, on your own Mac.
 
-Today an engineer sits in the middle of the work.
-Tasks, alerts, bug reports and Slack pings all land on them, they work the code with its tests, lint and scripts, and then they take it through review and release.
-In a software factory the AI sits in that middle seat instead.
-The inputs go to the AI, and the AI does the work in the code environment.
-You move outside the loop: you instruct the AI, you approve what goes out in your name, and you run the factory through its config, its policy, its budget and its audit log.
+Slack mentions, review requests, MR comments and failed pipelines go to your Claude instead of you.
+It does the work and brings the result to your Slack DM.
+Anything said in your name waits for your tap.
 
-standin builds that loop on top of the Claude Code you already have.
-When someone mentions you, asks for your review, comments on your merge request, or your pipeline fails, standin reads the context and runs your Claude headlessly to research and prepare the work.
-It brings the result back to you in a Slack DM.
-Anything said or done in your name waits for your tap, unless you asked for it yourself and policy allows it.
-
-It is one small Rust daemon plus a menu bar app.
-It uses the `claude` CLI you already have, with its login, its subscription quota, its connectors and its subagents.
-It never calls a model API directly, and it needs no server and no public URL.
+One Rust daemon and a menu bar app, on top of the `claude` CLI you already have.
+No server, no public URL, no direct model API calls.
 
 ## The factory
 
 ![The software factory: the AI sits between the inputs and the code, and the dev stands outside the box](docs/software-factory.png)
 
-In standin, the AI is your Claude, the arrow from Dev to AI is your DM with the bot, and the arrow from Dev to the whole box is the config, the policy, the caps and `pause`.
-The drawing shows GitHub, and standin works with GitLab today.
-
-Here is what standin covers today, and what it does not cover yet.
-
-- Inputs.
-  standin takes Slack mentions and DMs, GitLab todos, review requests, comments on your MRs, and failed pipelines on your MRs.
-  A task queue such as Jira, production alerts, and bug reports are not sources yet.
-- The AI and the code.
-  Your own requests run as a full Claude session in a fresh git worktree, with shell, edits and subagents inside a sandbox.
-  It can prepare a fix and propose a push to a `standin/*` branch or a new MR.
-  It does not yet loop on its own until tests, lint and CI pass.
-- Review.
-  standin drafts review comments, replies to review threads and MR approvals, and each one waits for your tap.
-- Release.
-  Merging is always refused, so nothing ships without you.
-
-The gate on release is deliberate.
-standin reads text written by other people, and some of that text will try to steer an AI.
-Its safety rests on two rules.
-No run that reads other people's text can also write as you, and anything said in your name waits for your tap.
-The [security model](#security-model) explains how that works.
-Moving more of the work inside the factory, for example letting low-risk changes merge once CI is green, would be a policy decision for each kind of action, not the removal of those rules.
+- In: Slack and GitLab today. Jira, alerts and bug reports not yet.
+- Work: Claude runs in a sandboxed worktree and proposes pushes and MRs. It does not yet loop until CI is green.
+- Out: replies, comments and approvals wait for your tap. Merge is always refused.
 
 ## Who it is for
 
@@ -256,19 +228,10 @@ The design assumes that.
 
 ## Roadmap
 
-These steps move more of the factory's work inside the box.
-Each one keeps the two rules from [the factory](#the-factory) section, and anything that acts without your tap does so only through a policy entry you turned on.
-
-1. More inputs.
-   Add a task queue such as Jira, production alerts, and bug reports as sources, through the same intake that Slack and GitLab use.
-2. A loop until CI passes.
-   Let an owner lane run keep working on its own `standin/*` branch until tests, lint and the pipeline pass, and then ask once with the finished change.
-3. Your voice.
-   Today standin drafts replies to other people in plain, complete sentences.
-   A voice file that you write, describing how you talk to your team, would let those drafts sound like you, so the edit before you approve gets shorter.
-   The file would stay on your machine and be named in config.
-4. Policy for low-risk changes.
-   Let named kinds of change, in named projects, merge once CI is green, as an opt-in policy entry for each kind.
+1. More inputs: Jira, alerts, bug reports.
+2. Loop on a `standin/*` branch until CI is green, then ask once.
+3. Drafts in your voice, from a voice file on your machine.
+4. Opt-in merge for low-risk changes once CI is green.
 
 ## Development
 
