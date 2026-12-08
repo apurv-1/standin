@@ -4,6 +4,11 @@ standin is a small always-on program that connects the messages addressed to you
 Something reaches you in Slack or GitLab, standin decides whether it needs you, runs Claude headlessly to research and prepare the work, and brings the result back to the same Slack thread.
 Anything said or done in your name waits for your tap, unless you asked for it yourself and policy allows it.
 
+The larger idea is a software factory for one engineer, as the README's [factory section](../README.md#the-factory) draws it.
+The inputs go to the AI instead of to the engineer, the AI does the work in the code environment, and the engineer stands outside the loop to instruct, approve and set policy.
+v2 builds the parts of that loop that are safe for one person's Mac: intake from Slack and GitLab, the two lanes, and a policy gate in front of every outward action.
+The README's roadmap lists what comes next.
+
 This document is the build spec for v2.
 v1 is the TypeScript daemon in `src/`, and it keeps running until v2 reaches parity.
 
@@ -69,7 +74,7 @@ A prefix matches whole path segments, ignoring case, so `group/sub` covers `grou
 
 ### Later sources
 
-Jira and Confluence come later through the same intake interface.
+Jira and Confluence, production alerts and bug reports come later through the same intake interface.
 Each source is a module that turns outside data into `Event`s.
 
 ## Who sent it: trust tiers

@@ -1,7 +1,7 @@
 [package]
 name = "standin"
 version = "0.2.0"
-description = "Connects the Slack and GitLab messages addressed to you with Claude Code running on your own machine."
+description = "A software factory for one engineer: Slack and GitLab work goes to Claude Code on your own machine, and anything said in your name waits for your tap."
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
